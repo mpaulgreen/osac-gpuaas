@@ -5,7 +5,7 @@ VPC** with **1 GPU worker node** (8 GPUs — H100 or H200), ending with GPUs sch
 `nvidia-smi` passing. Read [`README.md`](./README.md) first for the **cost/quota warning** and *why*
 this uses UPI.
 
-**Target:** `ca-tor` region / `ca-tor-3` zone (H100/H200 available; adjust region/zone in Part A5 if needed).
+**Target:** OCP **5.0** (Kubernetes 1.36) · `ca-tor` region / `ca-tor-3` zone (H100/H200 available; adjust region/zone in Part A5 if needed). The OpenShift version is driven by the `OCP_CHANNEL` variable in Part A1 — bump that one line to retarget a different release.
 
 **Parts:** 0 orientation · A prerequisites (once) · B base cluster (3 masters, UPI) · C add 1× GPU
 node · D enable GPUs · E validate · F teardown.
@@ -53,17 +53,32 @@ ibmcloud plugin install cloud-object-storage -f    # COS (for the bootstrap igni
 brew install jq helm awscli            # aws CLI is only used for COS presigned URLs
 ```
 
-Install a **matching** `openshift-install` and `oc` (keep them the same minor version). Example with 4.22 on macOS Apple Silicon (swap `arm64`→`amd64` on Intel/Linux):
+Install a **matching** `openshift-install` and `oc` (keep them the same minor version). This guide
+targets **OCP 5.0** via the `OCP_CHANNEL` variable (macOS Apple Silicon shown; swap `arm64`→`amd64`
+on Intel/Linux):
 
 ```bash
-BASEURL=https://mirror.openshift.com/pub/openshift-v4/clients/ocp/stable-4.22
+OCP_CHANNEL=stable-5.0       # ← the single version knob; candidate-5.0 for the newest z-stream
+BASEURL=https://mirror.openshift.com/pub/openshift-v4/clients/ocp/$OCP_CHANNEL
 curl -L "$BASEURL/openshift-install-mac-arm64.tar.gz" | tar -xz -C /tmp openshift-install
 curl -L "$BASEURL/openshift-client-mac-arm64.tar.gz"  | tar -xz -C /tmp oc kubectl
 sudo mv /tmp/openshift-install /tmp/oc /tmp/kubectl /usr/local/bin/ && sudo chmod +x /usr/local/bin/{openshift-install,oc,kubectl}
 openshift-install version && oc version --client
 ```
 
-Verify the downloaded versions are 4.22.x:
+> **Version note (confirmed 2026-11-19):** OCP 5.0 is GA on the public mirror. `stable-5.0` resolves to
+> **5.0.1** (Kubernetes 1.36.5); `candidate-5.0` is **5.0.2** (K8s 1.36.6). The 4.x line ended at 4.22 —
+> there is no 4.23; 5.0 is the K8s 1.36 release. Confirm the channel before downloading:
+> ```bash
+> curl -sIL "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/$OCP_CHANNEL/release.txt" | head -1   # expect HTTP 200
+> ```
+> To pin a specific build or install a pre-release, point `OCP_CHANNEL` at another channel
+> (`candidate-5.0`, `fast-5.0`) or extract the tools straight from a release image instead of this
+> block — `oc adm release extract --tools <5.0-release-image-pullspec>`. Everything downstream (the
+> RHCOS image in B5, manifests, ignition) auto-tracks whichever `openshift-install` you install — no
+> other step is version-pinned.
+
+Verify the downloaded versions match your target minor (e.g., 5.0.x):
 ```bash
 openshift-install version | grep openshift-install
 oc version --client | grep Client
