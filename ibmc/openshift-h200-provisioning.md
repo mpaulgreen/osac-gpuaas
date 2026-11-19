@@ -667,8 +667,26 @@ oc get nodes -l feature.node.kubernetes.io/pci-10de.present=true    # the H100 n
 
 ### D2. NVIDIA GPU Operator
 
-Use a recent channel (the operator installs a driver that supports H200 — needs ≥ 570 / CUDA 12.8;
-`v25.10` is known-good). Check OperatorHub for the current channel if this one is stale.
+Use a recent channel (the operator installs a driver that supports H100/H200 — needs ≥ 570 / CUDA 12.8).
+On OCP 5.0 the certified `v26.7` channel resolves to `gpu-operator-certified.v26.7.3` (and `stable` points at the
+same build). Check OperatorHub if these are stale.
+
+> **⚠️ OCP 5.0 / RHCOS 10 — you MUST pin the driver version (done in the ClusterPolicy below).** The operator's
+> auto-selected default driver **595.91.07** (built 2026-08-17) CrashLoopBackOffs on RHCOS 10 / RHEL 10: its
+> start script runs `modprobe -a i2c_core …` under `set -e`, but on RHEL 10 `i2c_core` is **built into the
+> kernel** (not a loadable module), so `modprobe` returns non-zero and the EXIT trap kills `nvidia-driver-ctr`
+> *before* `nvidia.ko` loads (the DTK build itself succeeds — only the module-load step dies). Fixed by
+> [gpu-driver-container#1063](https://github.com/NVIDIA/gpu-driver-container/pull/1063) (merged 2026-10-30),
+> present only in driver images built **after** that date. Pin a post-fix image — this guide uses **`595.112.07`**
+> (built 2026-11-02; same 595 branch as the default, in the 26.7.x supported matrix). Confirm a candidate tag's
+> build date (`.created` must be ≥ 2026-10-31) before trusting it:
+> ```bash
+> TOKEN=$(curl -s "https://nvcr.io/proxy_auth?scope=repository:nvidia/driver:pull" | jq -r '.token')
+> ACC="application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+> D=$(curl -s -H "Authorization: Bearer $TOKEN" -H "Accept: $ACC" "https://nvcr.io/v2/nvidia/driver/manifests/595.112.07-rhel10.2" | jq -r '.manifests[]|select(.platform.architecture=="amd64")|.digest')
+> CD=$(curl -s -H "Authorization: Bearer $TOKEN" -H "Accept: $ACC" "https://nvcr.io/v2/nvidia/driver/manifests/$D" | jq -r '.config.digest')
+> curl -sL -H "Authorization: Bearer $TOKEN" "https://nvcr.io/v2/nvidia/driver/blobs/$CD" | jq -r '.created'
+> ```
 
 ```bash
 oc apply -f - <<EOF
@@ -704,7 +722,12 @@ spec:
   operator: {defaultRuntime: crio, use_ocp_driver_toolkit: true}
   daemonsets: {}
   nodeStatusExporter: {enabled: true}
-  driver: {enabled: true}
+  driver:                               # OCP 5.0 / RHCOS 10: pin a post-2026-10-30 driver image (see ⚠️ note above)
+    enabled: true
+    usePrecompiled: false
+    repository: nvcr.io/nvidia
+    image: driver
+    version: "595.112.07"
   toolkit: {enabled: true}
   devicePlugin: {enabled: true}
   dcgm: {enabled: true}
@@ -716,6 +739,15 @@ EOF
 echo "Waiting for ClusterPolicy ready (5-10 min: driver build + container pulls on the node)..."
 until [ "$(oc get clusterpolicy gpu-cluster-policy -o jsonpath='{.status.state}' 2>/dev/null)" = ready ]; do sleep 15; done
 ```
+
+> **If you first applied the ClusterPolicy with the default driver, hit the i2c_core crash, then edited
+> `driver.version`:** the operator updates the DaemonSet image but the rolling update can wedge behind the old
+> crash-looping pod (the DaemonSet stays `UP-TO-DATE 0`, the pod name never changes). Force the roll by deleting
+> the stuck pod once — the replacement pulls the pinned image, the DTK rebuilds (~5–10 min), and the driver loads:
+> ```bash
+> oc delete pod -n nvidia-gpu-operator -l app.kubernetes.io/component=nvidia-driver
+> oc get clusterpolicy gpu-cluster-policy -o jsonpath='{.status.state}{"\n"}'   # → ready
+> ```
 
 ---
 
