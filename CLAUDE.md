@@ -21,19 +21,19 @@ mig/
   rhoai-3.5-deploy.md             # RHOAI 3.5 deployment guide (prerequisite for mig/poc.md)
 
 dra/
-  poc.md                          # DRA research notes — all exercises validated (OCP 4.21 whole-GPU, OCP 4.22 DynamicMIG)
+  poc.md                          # DRA Phase 1 research notes — validated (OCP 4.21 whole-GPU, OCP 4.22 DynamicMIG)
+  phase2.md                       # DRA Phase 2 — ResourceClaimTemplate, constraints, topology (validated on OCP 4.22)
 ```
 
 ## Current cluster state (as of 2026-11-19)
 
 - **Account**: Ecosystem AI workloads (IBM Cloud 3179756), `ca-tor` / `ca-tor-3`
-- **Cluster**: OCP 4.22.22 (K8s 1.35), 3 masters (bx2-8x32) + 1 H100 worker (gx3d-160x1792x8h100)
-- **GPU**: 8 × H100 80GB HBM3, `nvidia.com/gpu: 8` schedulable, GPU Operator v26.7.3 (ClusterPolicy mode)
-- **Stack**: RHOAI 3.5.3, RHCL 1.4.3, cert-manager 1.20.1, COO 1.5.5, OTel, NFD
-- **MIG PoC**: All exercises (3.1–3.6) validated and documented in `mig/poc.md`
-- **DRA PoC**: All exercises validated and documented in `dra/poc.md` (DynamicMIG proven on OCP 4.22)
-- **TLS**: Let's Encrypt certs active on API + router
-- **FeatureSet**: `TechPreviewNoUpgrade` permanently enabled (unlocks `DRAPartitionableDevices`)
+- **Cluster**: OCP 5.0.1 (K8s 1.36.5), 3 masters (bx2-8x32) + 1 H100 worker (gx3d-160x1792x8h100) — freshly provisioned via UPI (`ibmc/openshift-h200-provisioning.md`)
+- **GPU**: 8 × H100 80GB HBM3, `nvidia.com/gpu: 8` schedulable, GPU Operator v26.7.3 (ClusterPolicy mode), **driver pinned to 595.112.07** (the default 595.91.07 crashes on RHCOS 10 — see provisioning gotcha)
+- **Stack**: NFD + NVIDIA GPU Operator only — this is a **clean base cluster**. RHOAI, RHCL, cert-manager, COO, OTel are **not** redeployed yet.
+- **TLS**: default self-signed (Let's Encrypt not reinstalled on this cluster)
+- **FeatureSet**: default — **no `TechPreviewNoUpgrade`** (clean 5.0 install, upgradeable; DRA tech-preview gates must be enabled to redo DRA work here)
+- **MIG / DRA PoCs**: validated and documented in `mig/poc.md`, `dra/poc.md`, `dra/phase2.md` on the **prior OCP 4.22 cluster (now torn down)** — not yet re-run on this 5.0 cluster
 
 ## Key facts
 
@@ -51,6 +51,7 @@ dra/
 - **Presigned URLs expire in 4h**: Regenerate `bootstrap-shim.ign` before B8 if B3 was done earlier.
 - **H100 hardware init takes 60-90 min**: Serial console is blank during this period — normal.
 - **`COS_IGN_BUCKET`/`COS_IMAGE_BUCKET` missing**: Env file must be started from the example or sed silently fails in B3/B5.
+- **OCP 5.0 / RHCOS 10 GPU driver crash**: GPU Operator's default driver `595.91.07` (built 2026-08-17) CrashLoopBackOffs on RHEL 10 — its start script `modprobe`s the now-builtin `i2c_core` under `set -e`, so `nvidia-driver-ctr` dies before `nvidia.ko` loads (DTK build itself succeeds). Pin a post-2026-10-30 driver (`595.112.07`) via `driver.version` in ClusterPolicy; if the roll wedges behind the old pod, `oc delete pod -n nvidia-gpu-operator -l app.kubernetes.io/component=nvidia-driver`. See guide Part D2.
 
 ## Gotchas (MIG)
 
@@ -62,7 +63,7 @@ dra/
 
 ## Gotchas (DRA)
 
-- **TechPreviewNoUpgrade is permanent**: Once set, it cannot be changed back and blocks minor version upgrades (e.g. OCP 4.22 → 4.23). Apply only on a cluster intended for tech preview work.
+- **TechPreviewNoUpgrade is permanent**: Once set, it cannot be changed back and blocks minor/major version upgrades (it is what pinned the prior cluster at 4.22, forcing a rebuild to reach 5.0). Apply only on a cluster intended for tech preview work — the fresh 5.0 cluster deliberately does NOT set it.
 - **ClusterPolicy and GPUCluster are mutually exclusive**: Cannot coexist. Delete ClusterPolicy before applying GPUCluster. The switch is effectively one-way (both CRs are irreversible once created).
 - **NvidiaDriver uses OCP DTK — no NGC credentials needed**: The `NvidiaDriver` CR builds the kernel driver in-cluster from `quay.io/openshift-release-dev` (included in OCP pull secret). Do NOT use `nvcr.io/nvidia/driver-rhel9` — that requires NGC credentials.
 - **DynamicMIG required for all MIG+DRA**: `mig.nvidia.com` ResourceSlices only appear when `featureGates.DynamicMIG: true` is set in GPUCluster. Without it, only whole-GPU `gpu.nvidia.com` devices appear — even if hardware has MIG instances configured.

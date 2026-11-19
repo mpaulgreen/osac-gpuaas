@@ -1,4 +1,4 @@
-# IBM Cloud — OpenShift with 2× H200 GPU nodes
+# IBM Cloud — OpenShift (OCP 5.0) with 1× H100 GPU node
 
 Provision an OpenShift cluster on **IBM Cloud VPC** with **1 H100 GPU worker node**, so we can serve
 a tool-capable coding model (Qwen2.5-Coder-32B / larger Granite) and run a real agentic task — the
@@ -32,15 +32,15 @@ no NVIDIA "metal" profile. So:
 | **IPI** (installer-provisioned) | ❌ Broken on IBM Cloud VPC — the CAPI provider boots RHCOS with no ignition (`metadata_service=false`, `user_data=null`). Wasted 7 attempts in the prior PoC. |
 | **UPI** (user-provisioned) | ✅ **The path this guide uses.** You create the VPC + instances directly, so ignition works. Proven on this exact profile. |
 
-**3. We deliberately keep it simple.** You asked for 2 *standalone* GPU nodes (not a multi-node
+**3. We deliberately keep it simple.** You asked for a *standalone* GPU node (not a multi-node
 training fabric), so this guide **drops RoCE/RDMA** entirely — no cluster network, no SR-IOV, no
 NVIDIA Network Operator. (Bonus: cross-node RoCE doesn't even work on these VPC instances — the prior
 PoC proved traffic falls back to TCP.) That removes the hardest, most error-prone steps.
 
 **4. ⚠️ Cost & capacity — plan before you provision.**
-- An 8×H200 HGX host is among the **most expensive** VPC resources (order **~$30–40/hour each**, so
-  **~$60–80/hour for two**, plus ~$1/hour for the 3 small masters). You pay for the whole node whether
-  or not all 8 GPUs are busy. **Provision → validate → tear down.** (Part F.)
+- An 8-GPU H100/H200 HGX host is among the **most expensive** VPC resources (order **~$30–40/hour**,
+  plus ~$1/hour for the 3 small masters). You pay for the whole node whether or not all 8 GPUs are
+  busy. **Provision → validate → tear down.** (Part F.)
 - **You almost certainly need a quota / capacity increase for H200** — request it via an IBM Cloud
   **support case / your account rep first** (it has lead time). `cannot_start_capacity` means no H200s
   are free in that zone right now — retry or try another zone. **Stopped instances still bill and still
@@ -60,8 +60,8 @@ see the guide's "Next steps").
 ## What you'll need (details in Part A)
 
 - macOS/Linux workstation; `ibmcloud` CLI (+ `vpc-infrastructure`, `cis`, `cloud-object-storage`
-  plugins), `openshift-install` + `oc` (matching, recent 4.x), `jq`, `helm`, `aws` CLI (for COS
-  presign only), `ssh-keygen`.
+  plugins), `openshift-install` + `oc` (matching, OCP 5.0 — see Part A1), `jq`, `helm`, `aws` CLI (for
+  COS presign only), `ssh-keygen`.
 - An IBM Cloud account with an **API key**, a **CIS** instance (DNS for your base domain), a **COS**
   instance, an uploaded **SSH public key**, and a Red Hat **pull secret**.
 - The requested **H200 quota** in your target region/zone.
