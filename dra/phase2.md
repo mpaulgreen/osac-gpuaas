@@ -479,9 +479,21 @@ GPU 0: NVIDIA H100 80GB HBM3 (UUID: GPU-397c9eea-...)
   MIG 2g.20gb  Device 0: (UUID: MIG-56483ba4-...)
   MIG 1g.10gb  Device 1: (UUID: MIG-11722c19-...)
 ```
-Allocation: `small → gpu-1-mig-1g10gb-19-0`, `big → gpu-1-mig-2g20gb-14-2` (same chip `gpu-1`). The
-inverse, `distinctAttribute`, forces devices onto *different* parents (e.g. spread for fault
-tolerance).
+Allocation: `small → gpu-1-mig-1g10gb-19-0`, `big → gpu-1-mig-2g20gb-14-2` (same chip `gpu-1`).
+
+> **⚠️ Correction (validated 2026-11-19): `distinctAttribute` — the documented "inverse" — is NOT
+> available on this cluster.** It is present in the `resource.k8s.io/v1` schema (`oc explain
+> resourceclaim.spec.devices.constraints` lists it), but the apiserver **prunes the field** on apply,
+> leaving the constraint empty and failing admission:
+> ```
+> The ResourceClaim "distinct-mig" is invalid:
+>   spec.devices.constraints[0].matchAttribute: Required value
+> ```
+> `distinctAttribute` was introduced **alongside `DRAConsumableCapacity` in K8s 1.34 and is gated by
+> it** — the same alpha gate that is off/unreachable on this locked cluster (§A3). So the *spread*
+> constraint (two devices forced onto **different** parents, e.g. anti-affinity for fault tolerance)
+> joins the blocked set; only `matchAttribute` (GA, locked-on) runs here. Roadmap is therefore
+> §A3's: `DRAConsumableCapacity` → Beta in K8s 1.36.
 
 > **Pod-form gotcha (hit during validation):** a `ResourceClaim` with multiple requests is referenced
 > by the pod **once** in `resourceClaims`; the *container* then names each request under
@@ -497,6 +509,74 @@ driver, or of **NVSwitch/Fabric-Manager partitioning** (`partitionN` attribute, 
 `FabricManagerPartitioning`, needs `FABRIC_MODE=1`). On this node the available topology levers are
 `parentUUID` (MIG co-location, §C2) and the PCI/NUMA attributes `resource.kubernetes.io/pcieRoot`,
 `pciBusID`, `numaNode` in CEL selectors. Recorded as a **negative result**, not a gap.
+
+### C4. Topology constraints on real node attributes — `numaNode` & `pcieRoot` ✅ (GA, validated 2026-11-19)
+
+§C3 said the PCI/NUMA attributes are "available levers" — here they are exercised live. On
+`ocp-h200-0` the 8 chips carry standard attributes and split cleanly:
+
+```
+gpu-0 numaNode=1 pcieRoot=pci0000:e6   gpu-4 numaNode=0 pcieRoot=pci0000:be
+gpu-1 numaNode=1 pcieRoot=pci0000:dc   gpu-5 numaNode=0 pcieRoot=pci0000:b4
+gpu-2 numaNode=1 pcieRoot=pci0000:d2   gpu-6 numaNode=0 pcieRoot=pci0000:aa
+gpu-3 numaNode=1 pcieRoot=pci0000:c8   gpu-7 numaNode=0 pcieRoot=pci0000:a0
+```
+→ **4 chips per NUMA node (0 and 1); every chip on its own distinct PCIe root.**
+
+**C4a — `matchAttribute: resource.kubernetes.io/numaNode`** (count: 2, co-locate on one NUMA node):
+allocated **gpu-4 + gpu-5, both `numaNode=0`** (different PCIe roots) — NUMA-local multi-GPU, the
+realistic affinity lever for a single node. ✅
+
+**C4b — CEL selector on NUMA node** (count: 2, pin to NUMA 0): allocated **gpu-6 + gpu-7, both
+`numaNode=0`**. ✅
+
+**C4c — `matchAttribute: resource.kubernetes.io/pcieRoot`** (count: 2, require a shared PCIe root):
+**unschedulable** — no two chips share a root, so the constraint is unsatisfiable and the pod stays
+`Pending` (a clean negative result, and the scheduler message is identical to the no-preemption case):
+```
+0/4 nodes are available: 4 cannot allocate all claims. ... Preemption is not helpful for scheduling.
+```
+
+> **⚠️ CEL form for standard attributes (resolves the Phase 1 ↔ Phase 2 inconsistency).** Standard
+> attributes are **domain-split** in CEL exactly like NVIDIA's: the domain is the key, the name is a
+> field — `device.attributes['resource.kubernetes.io'].numaNode`, **not** the full slash-key
+> `device.attributes['resource.kubernetes.io/numaNode']` (that is the *raw-JSON* key; see correction
+> #3). The `has()` guard must wrap a **field selection**, so guard the field, not the map index:
+> ```
+> # CORRECT: has() on the .numaNode field
+> has(device.attributes['resource.kubernetes.io'].numaNode) && device.attributes['resource.kubernetes.io'].numaNode == 0
+> # WRONG (compile error "invalid argument to has() macro"): has() on a map-index expression
+> has(device.attributes['resource.kubernetes.io/numaNode']) && ...
+> ```
+
+### C5. ResourceClaimTemplate at Deployment scale — per-pod claim + GC ✅ (GA, validated 2026-11-19)
+
+§1 states a `ResourceClaimTemplate` stamps out one claim *per pod*, GC'd with the pod. Exercised with
+a **Deployment, `replicas: 3`**, each pod requesting one whole GPU via `resourceClaimTemplateName`.
+Three distinct claims were auto-generated, each **owner-referenced to its pod**, each allocated a
+**distinct** chip and reserved for that pod:
+
+```
+gpu-workers-<rs>-cg7sr-gpu-sjrmd  owner=Pod/...-cg7sr  device=gpu-7  reservedFor=...-cg7sr
+gpu-workers-<rs>-nkb9z-gpu-5jwdt  owner=Pod/...-nkb9z  device=gpu-4  reservedFor=...-nkb9z
+gpu-workers-<rs>-nvx8h-gpu-wsdhc  owner=Pod/...-nvx8h  device=gpu-2  reservedFor=...-nvx8h
+```
+
+**`oc scale deploy gpu-workers --replicas=0`** → pods terminate → **all three claims
+garbage-collected** (3 → 0) with no manual cleanup. This is the production shape for
+Deployments/Jobs: the template owns claim lifecycle; a standalone `ResourceClaim` (used elsewhere in
+this doc) would instead persist until explicitly deleted.
+
+> **⚠️ SCC gotcha (hit during validation):** the standalone probe pods in this doc are applied by an
+> admin and can use the `privileged` SCC, so the driver-library `hostPath` mount
+> (`/run/nvidia/driver/usr/lib`, needed for `nvidia-smi`) works. **Controller-created pods are
+> different** — a Deployment's pods are created by the ReplicaSet controller as the namespace's
+> **default ServiceAccount**, which has no SCC allowing `hostPath`, so the same mount is rejected at
+> admission (`FailedCreate … hostPath volumes are not allowed to be used`). For workloads that only
+> *consume* the DRA device (no `nvidia-smi`), drop the hostPath mount; if the libraries are needed,
+> grant the workload SA an SCC (`oc adm policy add-scc-to-user hostmount-anyuid -z <sa>`) or mount the
+> libs another way. CUDA runtime containers that `LD_LIBRARY_PATH` into the injected CDI libs do not
+> need the hostPath at all.
 
 ---
 
@@ -639,6 +719,19 @@ A node is therefore **one mode at a time**: *DynamicMIG* **or** *MPS* **or** pla
    `DRAExtendedResource` bridge is alpha/blocked here (§D1).
 8. **Drain ordering:** when draining the GPU node, drain the **DRA driver last** (it must un-prepare
    devices after claim-holding pods are gone).
+9. **`distinctAttribute` is blocked here, not GA** — it is schema-present but apiserver-pruned, gated
+   by `DRAConsumableCapacity` (alpha, off/unreachable). Only `matchAttribute` runs. Corrects §C2's
+   "inverse… forces devices onto different parents" aside (§C2 note).
+10. **Standard-attribute CEL is domain-split** — `device.attributes['resource.kubernetes.io'].numaNode`,
+    with `has()` guarding the **field** (`.numaNode`), not the map index. This reconciles Phase 1's
+    "flat `device.attributes["architecture"].string`" (that is the *raw-JSON* shape, correction #3)
+    with Phase 2's domain-keyed CEL — CEL is **always** domain-split; JSON is flat (§C4).
+11. **Node topology attributes are real and usable** — `resource.kubernetes.io/{numaNode,pcieRoot,
+    pciBusID}` are published per chip; on this node numaNode splits 4/4 and every chip has a distinct
+    pcieRoot (so a same-pcieRoot constraint is unsatisfiable — §C4c).
+12. **Controller-created pods ≠ admin pods for SCC** — Deployment/Job pods run as the namespace
+    default SA and cannot use `hostPath`; the driver-lib mount pattern (§C5) works only for
+    admin-applied standalone pods or an SA granted an appropriate SCC.
 
 ---
 
@@ -649,12 +742,13 @@ A node is therefore **one mode at a time**: *DynamicMIG* **or** *MPS* **or** pla
 | **I0 Sandbox** | MIG `1g.10gb` | `mig.nvidia.com` + CEL `profile`; DynamicMIG on-demand | ✅ |
 | **I0+ density** | time-slice / MPS share | `GpuConfig` sharing (same-claim) | ✅ (time-slice, MPS) |
 | **I1 Serve** | whole GPU | `gpu.nvidia.com` + product/memory CEL | ✅ |
-| **I2 Multi-GPU** | 2+ chips, co-located slices | `count`/`All` + `matchAttribute: parentUUID` | ✅ (NVLink-clique N/A on 1 node) |
+| **I2 Multi-GPU** | 2+ chips, co-located slices | `count`/`All` + `matchAttribute: parentUUID`/`numaNode`; CEL topology selectors | ✅ (NVLink-clique N/A on 1 node) |
 | **I3 Reserved** | dedicated capacity | per-tenant node pool + `ResourceQuota`; no-preemption makes reservation necessary | ✅ (quota); node-pool is design |
 | **tenant caps** | per-namespace quota | `ResourceQuota` per DeviceClass | ✅ |
 | **fair-share/queueing** | Kueue over DRA | `DRAExtendedResource` / DRA-in-Kueue | ⛔ alpha/pending |
 | **device drain** | taint one GPU | `DRADeviceTaints` | ⛔ alpha |
 | **fractional share** | sub-slice divisible | `DRAConsumableCapacity` | ⛔ alpha |
+| **device spread** | anti-affinity (distinct parents) | `distinctAttribute` (gated by `DRAConsumableCapacity`) | ⛔ alpha |
 
 **Graduation path (why a production GPUaaS should track 1.36/1.37):** the alpha gates this locked
 4.22 cluster cannot run — `DRAExtendedResource`, `DRADeviceTaints`, `DRAConsumableCapacity`,
