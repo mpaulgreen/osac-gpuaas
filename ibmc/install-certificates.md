@@ -5,8 +5,9 @@ This guide documents the complete process for installing Let's Encrypt certifica
 Services (CIS)** rather than AWS Route53. It covers the unique challenges — NS delegation, CNAME
 shadowing, and CIS API integration — that are specific to this environment.
 
-> **Tested on:** OpenShift 4.21.30, cert-manager v1.20.0, IBM Cloud VPC (ca-tor).
-> The same approach also works on OpenShift 4.19+ with cert-manager v1.18+.
+> **Tested on:** OpenShift 4.21.30, cert-manager v1.20.0, IBM Cloud VPC (ca-tor); re-validated on
+> **OpenShift 5.0.1 (K8s 1.36.5)** with cert-manager v1.20.1 + IBM CIS webhook (Step 7 CNAME removal
+> was not needed — see the note there). The same approach also works on OpenShift 4.19+ with cert-manager v1.18+.
 
 ---
 
@@ -351,6 +352,14 @@ At this point the certificate will be in `Issuing` state with pending challenges
 writes `_acme-challenge` TXT records to CIS, but the `api` CNAME shadows the TXT — cert-manager
 can't verify the record exists.
 
+> **Observed on OCP 5.0.1 / CIS `ocp-cis` (2026-11-19): the shadowing did NOT occur — 7b–7d were
+> unnecessary.** CIS served the explicit `_acme-challenge.api` and `_acme-challenge.apps` TXT records
+> fine *alongside* the `api` and `*.apps` CNAMEs (explicit sub-names beat the CNAME/wildcard), and both
+> challenges self-validated in ~3 min with no API-DNS disruption. **Check first, cut if clear:** run 7a,
+> then `dig +short TXT _acme-challenge.api.${CLUSTER_NAME}.${BASE_DOMAIN} @$(dig +short NS $BASE_DOMAIN | head -1)`
+> — if it returns the TXT value, skip 7b–7d entirely and go straight to 7c (wait for `Ready`). Only remove
+> the `api` CNAME (7b) if its challenge is genuinely stuck on propagation.
+
 ### 7a. Verify the TXT is in CIS
 
 ```bash
@@ -549,5 +558,5 @@ oc get secret letsencrypt-production-account-key -n cert-manager -o yaml \
 
 ---
 
-**Last Updated:** September 7, 2026
-**Tested On:** OpenShift 4.21.30 on IBM Cloud VPC (ca-tor), cert-manager v1.20.0, IBM CIS webhook v0.1.0
+**Last Updated:** November 19, 2026
+**Tested On:** OpenShift 4.21.30 and **5.0.1 (K8s 1.36.5)** on IBM Cloud VPC (ca-tor), cert-manager v1.20.0 / **v1.20.1**, IBM CIS webhook v0.1.0

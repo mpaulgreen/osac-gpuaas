@@ -31,7 +31,7 @@ dra/
 - **Cluster**: OCP 5.0.1 (K8s 1.36.5), 3 masters (bx2-8x32) + 1 H100 worker (gx3d-160x1792x8h100) — freshly provisioned via UPI (`ibmc/openshift-h200-provisioning.md`)
 - **GPU**: 8 × H100 80GB HBM3, `nvidia.com/gpu: 8` schedulable, GPU Operator v26.7.3 (ClusterPolicy mode), **driver pinned to 595.112.07** (the default 595.91.07 crashes on RHCOS 10 — see provisioning gotcha)
 - **Stack**: NFD + NVIDIA GPU Operator only — this is a **clean base cluster**. RHOAI, RHCL, cert-manager, COO, OTel are **not** redeployed yet.
-- **TLS**: default self-signed (Let's Encrypt not reinstalled on this cluster)
+- **TLS**: Let's Encrypt certs active on the router (`api` + `*.apps`, auto-renew ~30d before expiry) via cert-manager v1.20.1 + IBM CIS webhook (`ibmc/install-certificates.md`). The `api:6443` kube-apiserver keeps its OpenShift-managed cert.
 - **FeatureSet**: default — **no `TechPreviewNoUpgrade`** (clean 5.0 install, upgradeable; DRA tech-preview gates must be enabled to redo DRA work here)
 - **MIG / DRA PoCs**: validated and documented in `mig/poc.md`, `dra/poc.md`, `dra/phase2.md` on the **prior OCP 4.22 cluster (now torn down)** — not yet re-run on this 5.0 cluster
 
