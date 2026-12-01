@@ -3,6 +3,11 @@
 A step-by-step guide for deploying Red Hat OpenShift AI 3.5 on the `ocp-h200` cluster (OCP 4.21.42,
 IBM Cloud VPC `ca-tor-3`). Required for MIG exercises 3.4 (DCGM metrics) and 3.6 (HardwareProfile).
 
+> **Re-validated on OCP 4.22.22 (K8s 1.35.9), 2026-12-01** — all 8 steps ran verbatim with zero
+> deviations (every operator channel resolves the same; RHOAI landed at 3.5.4). The Sail note below
+> still holds (4.22 ≥ 4.21.22). Note: RHOAI is **not** served on OCP 5.0 yet, so 4.22 is the current
+> ceiling for this guide.
+
 **Upstream BOM reference**: [`bom_rhoai_3.5.md`](https://github.com/mpaulgreen/osac-maas-design-drafts/blob/main/RHOAI%203.5/bom/bom_rhoai_3.5.md)
 
 ---
@@ -300,11 +305,11 @@ oc get csv --all-namespaces | grep -E "rhods|rhcl|lws|observability|telemetry" |
 
 ---
 
-## Installed Stack (validated on 2026-11-17)
+## Installed Stack (validated on 2026-11-17 @ OCP 4.21; re-validated 2026-12-01 @ OCP 4.22.22)
 
 | Operator | Version | Channel |
 |---|---|---|
-| Red Hat OpenShift AI | 3.5.3 | `stable-3.5` |
+| Red Hat OpenShift AI | 3.5.3 / **3.5.4** (4.22) | `stable-3.5` |
 | Red Hat Connectivity Link | 1.4.3 | `stable` |
 | Leader Worker Set | 1.0.1 | `stable-v1.0` |
 | Cluster Observability Operator | 1.5.5 | `stable` |
