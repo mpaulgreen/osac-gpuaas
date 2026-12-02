@@ -405,20 +405,77 @@ MIG layout as fixed per node and own the disruption itself:
 
 ### Finding 4: ConfigMap Propagation Delay
 
-Kubernetes propagates ConfigMap changes to running pods with a 30-60s delay. If the node label changes before the MIG Manager pod receives the updated ConfigMap, it fails with:
+Kubernetes mounts the MIG profile ConfigMap (the one `migManager.config.name` points at) into the MIG
+Manager pod as a file. When you **update** that ConfigMap, the kubelet refreshes the mounted copy only
+on its periodic sync (~30-60s) — so for up to a minute, `oc get configmap` shows the new content while
+the file *inside the running pod* is still stale. If you label the node with a profile that was just
+added, before that sync lands, MIG Manager reads its stale copy, can't find the profile, and fails:
 ```
 Error selecting MIG config: selected mig-config not present: <profile-name>
 ```
 
-**Fix:** After every ConfigMap update, restart the MIG Manager pod before changing the node label. The restarted pod reads the ConfigMap on startup, bypassing the propagation delay.
+**Fix:** after every ConfigMap edit, **restart the MIG Manager pod before changing the node label**. A
+freshly created pod mounts the ConfigMap's current content at startup — there is no stale cache to
+wait on. This only bites a **custom** ConfigMap where you just added or changed a profile; the
+built-in profiles in `default-mig-parted-config` already exist, so they never hit this.
+
+**Complete procedure** — update a custom ConfigMap and apply a new profile from it:
 
 ```bash
+# 0. Session setup (every new shell)
+source ~/.ibmcloud-h200-env && ibmcloud_login
+export KUBECONFIG="$INSTALL_DIR/auth/kubeconfig"
+export GPU_NODE=ocp-h200-0
+
+# 1. Update the custom ConfigMap — define EVERY profile you will label with, including
+#    all-disabled for toggling back. Never edit default-mig-parted-config in place (the operator
+#    owns it and overwrites changes on reconcile).
+oc apply -f - <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: custom-mig-config
+  namespace: nvidia-gpu-operator
+data:
+  config.yaml: |
+    version: v1
+    mig-configs:
+      all-disabled:
+        - devices: all
+          mig-enabled: false
+      all-1g.10gb:
+        - devices: all
+          mig-enabled: true
+          mig-devices: { "1g.10gb": 7 }
+      custom-mixed:
+        - devices: all
+          mig-enabled: true
+          mig-devices: { "1g.10gb": 2, "2g.20gb": 1, "3g.40gb": 1 }
+EOF
+
+# 2. Point ClusterPolicy at the custom ConfigMap (no-op if already set)
+oc patch clusterpolicy gpu-cluster-policy --type=merge \
+  -p '{"spec":{"migManager":{"config":{"name":"custom-mig-config"}}}}'
+
+# 3. THE FIX — restart MIG Manager so it reads the updated ConfigMap immediately
 MIG_POD=$(oc get pod -n nvidia-gpu-operator -l app=nvidia-mig-manager \
   --field-selector spec.nodeName=${GPU_NODE} -o jsonpath='{.items[0].metadata.name}')
 oc delete pod -n nvidia-gpu-operator ${MIG_POD}
-oc wait pod -l app=nvidia-mig-manager -n nvidia-gpu-operator --for=condition=Ready --timeout=60s
-# Then change the node label
+oc rollout status ds/nvidia-mig-manager -n nvidia-gpu-operator --timeout=90s
+
+# 4. NOW change the node label (clear stale state first, then set the profile)
+oc label node ${GPU_NODE} nvidia.com/mig.config.state-
+oc label node ${GPU_NODE} nvidia.com/mig.config=custom-mixed --overwrite
+
+# 5. Verify the reconfiguration applied
+until oc get node ${GPU_NODE} \
+  -o jsonpath='{.metadata.labels.nvidia\.com/mig\.config\.state}' 2>/dev/null \
+  | grep -q '^success$'; do echo "  waiting..."; sleep 10; done
+oc get node ${GPU_NODE} -o jsonpath='{.status.allocatable}' | jq . | grep -iE 'gpu|mig'
 ```
+
+> `oc rollout status ds/nvidia-mig-manager` is more robust than `oc wait -l … --for=condition=Ready`,
+> which can transiently miss during the delete→respawn gap.
 
 ### Finding 5: RHOAI 3.5 HardwareProfile Integration
 
