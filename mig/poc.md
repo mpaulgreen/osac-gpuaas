@@ -486,6 +486,22 @@ RHOAI 3.5 uses `HardwareProfile` (`infrastructure.opendatahub.io/v1`) exclusivel
 - `spec.scheduling.type` is required; use `"Node"` for nodeSelector-based scheduling
 - `AcceleratorProfile` CRD does not exist in RHOAI 3.5
 
+**What a HardwareProfile is — the MIG-slice → RHOAI bridge.** A raw MIG slice
+(`nvidia.com/mig-1g.10gb`) is just a Kubernetes extended resource — data scientists in the RHOAI
+dashboard never see it and can't request it by hand. A `HardwareProfile` is the **catalog entry** that
+turns one slice tier into a selectable, self-service hardware option. It has two parts:
+
+- **`identifiers`** — the resource the profile hands out: the slice, as an `Accelerator`, with
+  `minCount` / `maxCount` / `defaultCount` (here 1–7, since one card holds up to 7× `1g.10gb`).
+- **`scheduling`** — how pods using the profile are placed: `type: Node` with the `mig.capable`
+  nodeSelector and the `nvidia.com/gpu` toleration.
+
+Nothing *references* a HardwareProfile the way a pod references a PVC — **RHOAI consumes it**. When a
+user picks the profile in the dashboard, the RHOAI controller generates the workbench / model-server
+pod and injects the `identifiers` as resource requests plus the `scheduling` block. So one
+HardwareProfile per MIG tier exposes the cost-tier menu (small / medium / large) to tenants as
+self-service — the dashboard-facing complement to the cluster-level MIG slicing below.
+
 ```bash
 # Create HardwareProfiles for each MIG slice type offered
 cat <<EOF | oc apply -f -
@@ -571,14 +587,17 @@ EOF
 oc get hardwareprofile -n redhat-ods-applications
 ```
 
-**Validation** — test pod using the same nodeSelector and resource as the HardwareProfile:
+**Validation (the slice precondition, not the profile itself).** This bare pod requests the same slice
+and scheduling the profile declares, confirming the resource is schedulable on the node. It does
+**not** go through RHOAI, so it doesn't exercise the profile → pod translation — it's the lower-layer
+check that the pod RHOAI *would* generate is going to schedule:
 
 ```bash
 oc apply -n poc3-mig -f - <<'TESTEOF'
 apiVersion: v1
 kind: Pod
 metadata:
-  name: mig-hw-profile-test
+  name: mig-slice-schedulable-test
   namespace: poc3-mig
 spec:
   containers:
@@ -599,13 +618,16 @@ spec:
   restartPolicy: Never
 TESTEOF
 
-oc wait pod/mig-hw-profile-test -n poc3-mig --for=condition=Ready --timeout=60s
-oc logs -n poc3-mig mig-hw-profile-test | grep -E 'MIG|GI|Memory'
+oc wait pod/mig-slice-schedulable-test -n poc3-mig --for=condition=Ready --timeout=60s
+oc logs -n poc3-mig mig-slice-schedulable-test | grep -E 'MIG|GI|Memory'
 # Expected: MIG device table with 1g.10gb profile, ~9984 MiB
-oc delete pod mig-hw-profile-test -n poc3-mig --grace-period=0
+oc delete pod mig-slice-schedulable-test -n poc3-mig --grace-period=0
 ```
 
-**ServingRuntime annotation** — once a runtime exists, annotate it so the RHOAI dashboard recommends the MIG profile:
+**ServingRuntime annotation (a UI hint, not a functional step).** Once a serving runtime exists,
+annotate it so the RHOAI dashboard *recommends* the MIG profile when a model is deployed with that
+runtime. This only steers the dashboard's default selection — it doesn't place anything on a slice by
+itself:
 
 ```bash
 oc patch clusterservingruntime <runtime-name> --type=merge -p '
@@ -617,6 +639,31 @@ oc patch clusterservingruntime <runtime-name> --type=merge -p '
   }
 }'
 ```
+
+**How it's used with RHOAI (end-to-end).** The HardwareProfiles above are the *supply side* — the
+tier menu. A tenant consumes one like this:
+
+1. In the **RHOAI dashboard**, the data scientist creates a Workbench, Notebook, or Model Server and
+   selects a hardware profile — e.g. "NVIDIA H100 MIG 1g.10gb".
+2. RHOAI generates the pod, **injecting** `nvidia.com/mig-1g.10gb: 1` (from `identifiers`) plus the
+   `mig.capable` nodeSelector + toleration (from `scheduling`). The user never hand-writes a request.
+3. The scheduler binds the pod to a free `1g.10gb` slice; the workload runs hardware-isolated on it.
+4. Confirm RHOAI actually translated the profile into the generated pod:
+
+```bash
+# resource request RHOAI injected from the profile's identifiers:
+oc get pod -n <workbench-ns> <generated-pod> -o jsonpath='{.spec.containers[0].resources.requests}'
+# → map[nvidia.com/mig-1g.10gb:1]
+# and the scheduling it injected:
+oc get pod -n <workbench-ns> <generated-pod> -o jsonpath='{.spec.nodeSelector}'
+# → map[nvidia.com/mig.capable:true]
+```
+
+**Why this matters for GPUaaS.** Each HardwareProfile is one self-service **tenant tier**: `1g.10gb` =
+small, `2g.20gb` = medium, `3g.40gb` = large. A tenant picks a tier from a dropdown and RHOAI handles
+the slice request, scheduling, and isolation underneath — the dashboard-facing expression of the MIG
+cost-tier model. The serving-runtime annotation above just pre-selects the matching tier for a given
+model runtime.
 
 Dashboard URL: `https://rhods-dashboard-redhat-ods-applications.apps.ocp-h200.ibmc.kni.syseng.devcluster.openshift.com`
 
@@ -661,7 +708,7 @@ GPU_NODE="${H200_0_NODE:-ocp-h200-0}"   # from ~/.ibmcloud-h200-env
 
 # Step 1: Delete workloads and namespace
 oc delete jobs --all -n poc3-mig 2>/dev/null || true
-oc delete pod mig-hw-profile-test -n poc3-mig --grace-period=0 2>/dev/null || true
+oc delete pod mig-slice-schedulable-test -n poc3-mig --grace-period=0 2>/dev/null || true
 oc delete namespace poc3-mig
 
 # Step 2: Switch ClusterPolicy back to default ConfigMap FIRST.
