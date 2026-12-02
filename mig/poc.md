@@ -13,7 +13,7 @@
 - **GPU Operator**: NVIDIA GPU Operator installed with ClusterPolicy `ready` (`oc get clusterpolicy gpu-cluster-policy`)
 - **NFD**: Node Feature Discovery labeling the GPU node (`nvidia.com/mig.capable=true`)
 - **RHOAI 3.5** (required for DCGM Prometheus path and HardwareProfile integration):
-  Deploy first → see [`rhoai-3.5-deploy.md`](./rhoai-3.5-deploy.md)
+  Deploy first → see [`../ibmc/rhoai-3.5-deploy.md`](../ibmc/rhoai-3.5-deploy.md)
 
 ---
 
@@ -99,7 +99,7 @@ until oc get node ${GPU_NODE} -o jsonpath='{.metadata.labels.nvidia\.com/mig\.co
 until [ "$(oc get node ${GPU_NODE} -o jsonpath='{.status.allocatable.nvidia\.com/mig-1g\.10gb}' \
   2>/dev/null)" = "56" ]; do sleep 10; done
 
-oc get node ${GPU_NODE} -o jsonpath='{.status.allocatable}' | jq . | grep -i mig
+oc get node ${GPU_NODE} -o jsonpath='{.status.allocatable}' | jq . | grep -iE 'gpu|mig'
 # "nvidia.com/gpu": "0"          ← whole GPUs hidden when MIG is active (expected)
 # "nvidia.com/mig-1g.10gb": "56" ← 7 slices × 8 chips
 ```
@@ -241,6 +241,18 @@ Both see `MIG M.` mode, `~9.5 GB` memory, and different GI IDs — confirming ha
 
 DCGM reports one metric row per MIG instance using labels `GPU_I_PROFILE` and `GPU_I_ID` (not `gpu_instance_id` as the NVIDIA docs sometimes show).
 
+> **Two metric-naming gotchas (GPU Operator v26.7.3 / recent `dcgm-exporter`):**
+> - **Names carry an OpenMetrics unit suffix.** Use `DCGM_FI_DEV_GPU_TEMP_CELSIUS`,
+>   `DCGM_FI_DEV_FB_USED_BYTES`, `DCGM_FI_DEV_SM_CLOCK_HERTZ`, `DCGM_FI_DEV_BOARD_POWER_WATTS`. The
+>   old unsuffixed names (`DCGM_FI_DEV_GPU_TEMP`) return an **empty** result — a valid query with
+>   zero series and **no error**, which looks like a monitoring failure but is just a wrong name.
+>   List what's actually exported with `count by (__name__)({job="nvidia-dcgm-exporter"})`.
+> - **Only per-instance metrics carry the MIG labels.** `GPU_I_PROFILE`/`GPU_I_ID` appear on
+>   per-slice metrics — `DCGM_FI_DEV_FB_USED_BYTES`, `DCGM_FI_DEV_FB_CAPACITY_BYTES`, and the
+>   `DCGM_FI_PROF_*_UTIL_RATIO` utilization metrics. Device-level sensors (temperature, power,
+>   clocks) report **one row per physical chip** with no MIG labels. For per-tenant attribution,
+>   query a per-instance metric.
+
 > **Note:** The DCGM exporter container does not include `wget` or `curl`. Use `oc port-forward`.
 
 ```bash
@@ -255,11 +267,11 @@ curl -s http://localhost:9400/metrics | grep 'GPU_I_PROFILE' | head -10
 kill $PF_PID 2>/dev/null
 ```
 
-**Observed metric label format:**
+**Observed metric label format** (per-slice metrics; note the `MIG ` prefix in `GPU_I_PROFILE`):
 ```
-DCGM_FI_DEV_GPU_TEMP{gpu="0",GPU_I_PROFILE="1g.10gb",GPU_I_ID="9",...} 29
-DCGM_FI_DEV_GPU_TEMP{gpu="0",GPU_I_PROFILE="2g.20gb",GPU_I_ID="3",...} 29
-DCGM_FI_DEV_GPU_TEMP{gpu="0",GPU_I_PROFILE="3g.40gb",GPU_I_ID="2",...} 29
+DCGM_FI_DEV_FB_CAPACITY_BYTES{gpu="2",GPU_I_PROFILE="MIG 3g.40gb",GPU_I_ID="2",...} 4.2412802048e+10
+DCGM_FI_DEV_FB_CAPACITY_BYTES{gpu="2",GPU_I_PROFILE="MIG 2g.20gb",GPU_I_ID="3",...} 2.1072183296e+10
+DCGM_FI_DEV_FB_USED_BYTES{gpu="2",GPU_I_PROFILE="MIG 1g.10gb",GPU_I_ID="10",...} 0
 ```
 
 With `custom-mixed` active on 8 chips, 32 total metric rows are generated (4 MIG instances per chip × 8 chips).
@@ -287,9 +299,12 @@ oc patch clusterpolicy gpu-cluster-policy --type=merge -p \
 sleep 60
 THANOS_ROUTE=$(oc get route thanos-querier -n openshift-monitoring -o jsonpath='{.spec.host}')
 TOKEN=$(oc create token prometheus-k8s -n openshift-monitoring --duration=1h)
+# Per-slice memory used — a per-instance metric, so GPU_I_PROFILE/GPU_I_ID are populated.
 curl -sk -H "Authorization: Bearer ${TOKEN}" \
-  "https://${THANOS_ROUTE}/api/v1/query?query=DCGM_FI_DEV_GPU_TEMP" | \
-  jq '.data.result[] | {gpu: .metric.gpu, profile: .metric.GPU_I_PROFILE, instance_id: .metric.GPU_I_ID, temp_c: .value[1]}'
+  "https://${THANOS_ROUTE}/api/v1/query?query=DCGM_FI_DEV_FB_USED_BYTES" | \
+  jq '.data.result[] | {gpu: .metric.gpu, profile: .metric.GPU_I_PROFILE, instance_id: .metric.GPU_I_ID, bytes: .value[1]}'
+# Device-level metrics (DCGM_FI_DEV_GPU_TEMP_CELSIUS, *_BOARD_POWER_WATTS, *_SM_CLOCK_HERTZ) have
+# one row per physical chip and NO GPU_I_PROFILE label. The old unsuffixed names return 0 series.
 ```
 
 **GPUaaS billing implication:** `GPU_I_PROFILE` identifies the billing tier; `GPU_I_ID` + `gpu` + `UUID` uniquely identify the slice. The OTel Collector joins these DCGM rows with pod/namespace labels to attribute GPU-seconds to specific tenants.
@@ -600,4 +615,4 @@ oc get node ${GPU_NODE} -o jsonpath='{.status.allocatable}' | jq . | grep -E 'nv
 - [NVIDIA MIG User Guide](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/)
 - [RHOAI 3.5 — Working with Hardware Profiles](https://docs.redhat.com/en/documentation/red_hat_openshift_ai_self-managed/3.5/html/working_with_accelerators/working-with-hardware-profiles_accelerators)
 - Cluster deployment: [`../ibmc/openshift-h200-provisioning.md`](../ibmc/openshift-h200-provisioning.md)
-- RHOAI deployment: [`rhoai-3.5-deploy.md`](./rhoai-3.5-deploy.md)
+- RHOAI deployment: [`../ibmc/rhoai-3.5-deploy.md`](../ibmc/rhoai-3.5-deploy.md)
