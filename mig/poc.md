@@ -669,36 +669,6 @@ Dashboard URL: `https://rhods-dashboard-redhat-ods-applications.apps.ocp-h200.ib
 
 ---
 
-## Operational Procedures
-
-### Change MIG layout (from any state)
-
-```bash
-source ~/.ibmcloud-h200-env
-export KUBECONFIG="$INSTALL_DIR/auth/kubeconfig"
-GPU_NODE="${H200_0_NODE:-ocp-h200-0}"
-
-# 1. If using a custom ConfigMap, update it and restart MIG Manager first
-#    (see Configuration section for the custom ConfigMap block)
-
-# 2. Delete state label + change label (toggle through all-disabled if switching between non-disabled configs)
-oc label node ${GPU_NODE} nvidia.com/mig.config.state-
-oc label node ${GPU_NODE} nvidia.com/mig.config=all-disabled --overwrite
-sleep 20
-oc label node ${GPU_NODE} nvidia.com/mig.config=<target-profile> --overwrite
-
-# 3. Wait for confirmed success
-until oc get node ${GPU_NODE} -o jsonpath='{.metadata.labels.nvidia\.com/mig\.config\.state}' \
-  2>/dev/null | grep -q "^success$"; do echo "  waiting..."; sleep 15; done
-oc logs -n nvidia-gpu-operator -l app=nvidia-mig-manager --tail=3 | grep "Successfully updated"
-
-# 4. Wait for device plugin to re-advertise
-until [ "$(oc get node ${GPU_NODE} -o jsonpath='{.status.allocatable.nvidia\.com/mig-<profile>}' \
-  2>/dev/null)" != "0" ]; do sleep 10; done
-```
-
----
-
 ## Full Cleanup
 
 ```bash
