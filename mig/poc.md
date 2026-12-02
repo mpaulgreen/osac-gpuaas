@@ -316,19 +316,45 @@ The MIG Manager drains ALL GPU workloads before reconfiguring — even when the 
 Verification — start a `sleep 600` job on a MIG slice, then trigger reconfiguration:
 
 ```bash
-# Start long-running workload
+# Start a long-running workload holding a 1g.10gb slice
 oc apply -n poc3-mig -f - <<'EOF'
-...  (job spec requesting nvidia.com/mig-1g.10gb: 1) ...
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mig-drain-test
+spec:
+  template:
+    spec:
+      containers:
+        - name: sleeper
+          image: nvcr.io/nvidia/cuda:12.6.3-base-ubi9
+          command: ["sh", "-c", "nvidia-smi -L && sleep 600"]
+          resources:
+            requests:
+              nvidia.com/mig-1g.10gb: "1"
+            limits:
+              nvidia.com/mig-1g.10gb: "1"
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
 EOF
 
-# Observe: trigger reconfiguration and poll pod state + resources
+# Wait until the pod is actually Running on a slice before reconfiguring
+oc wait --for=condition=Ready pod -l job-name=mig-drain-test -n poc3-mig --timeout=120s
+
+# Trigger reconfiguration: disable MIG, then re-slice to all-1g.10gb
 oc label node ${GPU_NODE} nvidia.com/mig.config.state-
 oc label node ${GPU_NODE} nvidia.com/mig.config=all-disabled --overwrite
 sleep 20
 oc label node ${GPU_NODE} nvidia.com/mig.config=all-1g.10gb --overwrite
 
-until ...; do
-  echo "Pod: $(oc get pods -n poc3-mig --no-headers | awk '{print $1, $3}')"
+# Poll pod state + MIG resources until the re-slice completes (56 slices back)
+until [ "$(oc get node ${GPU_NODE} -o jsonpath='{.status.allocatable.nvidia\.com/mig-1g\.10gb}' 2>/dev/null)" = "56" ]; do
+  echo "Pod: $(oc get pods -n poc3-mig -l job-name=mig-drain-test --no-headers | awk '{print $1, $3}')"
   echo "MIG: $(oc get node ${GPU_NODE} -o jsonpath='{.status.allocatable}' | jq . | grep mig)"
   sleep 10
 done
