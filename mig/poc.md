@@ -385,12 +385,23 @@ done
 > call the instant its MIG instance disappeared: a silent, uncoordinated disruption, not a graceful
 > drain.
 
-**Operational implication:** a MIG reconfig is destructive to in-use slices but does **not** clean up
-after itself. O3 (reserved) tenants need dedicated nodes with stable MIG configs. O0 (scavenged)
-tenants are **not** gracefully evicted — their pods keep running on a dead GPU and must be explicitly
-drained (cordon + delete) or left to finish before the node's capacity re-stabilizes. The entitlement
-controller should **evict GPU pods before** reconfiguring, and avoid MIG reconfigs on nodes with
-active entitlements.
+**Operational implication — MIG geometry is a slow, node-level property, not a live tuning knob.**
+A re-slice rips up *every* in-use slice on the node, the GPU Operator never protects user pods, and
+the node's capacity stays wedged until those pods release their slices. So the platform must treat
+MIG layout as fixed per node and own the disruption itself:
+
+- **Pin geometry per node pool, by profile.** Don't re-slice a shared node on demand — changing a
+  node's layout means draining it first, never reconfiguring under live tenants.
+- **The entitlement controller must cordon + evict GPU pods *before* a reconfig** — the operator
+  won't. A reconfig on a busy node silently breaks its tenants and leaves the node unschedulable
+  until they exit.
+- **O3 (reserved) tenants → dedicated, fixed-geometry nodes.** You cannot safely re-slice under them.
+- **O0 (scavenged) tenants are not gracefully evicted.** Their pods keep running on a dead GPU; the
+  platform must drain them (cordon + delete) or let them finish, then wait for capacity to
+  re-stabilize before the node is usable again.
+- **This is the core motivation for the DRA / DynamicMIG track.** DRA changes slice geometry *per
+  claim* without a node-wide, tenant-breaking reconfiguration — removing exactly this constraint. See
+  `dra/poc.md`.
 
 ### Finding 4: ConfigMap Propagation Delay
 
