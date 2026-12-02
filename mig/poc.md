@@ -309,9 +309,15 @@ curl -sk -H "Authorization: Bearer ${TOKEN}" \
 
 **GPUaaS billing implication:** `GPU_I_PROFILE` identifies the billing tier; `GPU_I_ID` + `gpu` + `UUID` uniquely identify the slice. The OTel Collector joins these DCGM rows with pod/namespace labels to attribute GPU-seconds to specific tenants.
 
-### Finding 3: Drain-Before-Reconfigure is Mandatory and Disruptive
+### Finding 3: Reconfiguration Does Not Evict User Pods — It Silently Orphans Their Slices
 
-The MIG Manager drains ALL GPU workloads before reconfiguring — even when the slice type the workload uses exists in both the old and new config. The drain window lasts ~60-90s while resources show `0` in Kubernetes.
+A MIG reconfiguration does **not** evict user workload pods. The MIG Manager shuts down the GPU
+Operator's *own* components (device plugin, GFD, DCGM) and repartitions the hardware — but a running
+user pod is left in place. Its GPU instance is destroyed and recreated underneath it, so the pod
+keeps `Running` with a now-dangling GPU handle. The hardware reaches `mig.config.state=success`
+quickly (~60-90s), but the device-plugin-advertised count in `allocatable` does **not** stabilize
+until the orphaned pod releases its slice — which, for a pod that is never actively evicted, means
+when it exits on its own.
 
 Verification — start a `sleep 600` job on a MIG slice, then trigger reconfiguration:
 
@@ -360,13 +366,31 @@ until [ "$(oc get node ${GPU_NODE} -o jsonpath='{.status.allocatable.nvidia\.com
 done
 ```
 
-**Observed sequence:**
-1. Pod remains `Running` for ~80s
-2. MIG resources drop to `0` (device plugin disabled during drain)
-3. Hardware reconfigures
-4. `state=success`; `nvidia.com/mig-1g.10gb: 56` re-appears
+**Observed sequence** (validated live: `custom-mixed` → `all-disabled` → `all-1g.10gb`, with one pod holding a `1g.10gb` slice):
 
-**Operational implication:** O3 (reserved) tenants need dedicated nodes with stable MIG configs; O0 (scavenged) tenants accept eviction during reconfiguration as part of their service contract. The entitlement controller should avoid MIG reconfigs on nodes with active entitlements.
+1. The user pod (`mig-drain-test-*`) stays `Running` the **entire** time — it is never evicted.
+2. The GPU Operator disables its own components; `allocatable` MIG resources drop to `0` (stale keys
+   from the prior config — `mig-2g.20gb`, `mig-3g.40gb` — linger at `0` until the kubelet GCs them).
+3. The hardware repartitions to 56× `1g.10gb` **despite** the pod still holding a slice — MIG Manager
+   logs `Successfully updated to MIG config: all-1g.10gb` and sets `mig.config.state=success` within
+   ~60-90s. `nvidia-smi mig -lgi` confirms 56 GIs, and MIG Manager reports `No running processes
+   found` (the pod's old instance is already gone).
+4. The device plugin restarts and re-enumerates, but `allocatable mig-1g.10gb` does **not** settle at
+   `56` while the orphaned pod lingers — it churns through transient values (`0`, a stale `16`).
+5. Only when the workload **exits** (here, `sleep 600` completed → pod `Completed` → slice released)
+   does `allocatable` hold steady at `56` and the poll loop exit. End-to-end time is dominated by the
+   pod's own lifetime, **not** the ~90s hardware reconfiguration.
+
+> **The pod never errored** — it was only `sleep`ing. A real CUDA workload would fail on its next GPU
+> call the instant its MIG instance disappeared: a silent, uncoordinated disruption, not a graceful
+> drain.
+
+**Operational implication:** a MIG reconfig is destructive to in-use slices but does **not** clean up
+after itself. O3 (reserved) tenants need dedicated nodes with stable MIG configs. O0 (scavenged)
+tenants are **not** gracefully evicted — their pods keep running on a dead GPU and must be explicitly
+drained (cordon + delete) or left to finish before the node's capacity re-stabilizes. The entitlement
+controller should **evict GPU pods before** reconfiguring, and avoid MIG reconfigs on nodes with
+active entitlements.
 
 ### Finding 4: ConfigMap Propagation Delay
 
