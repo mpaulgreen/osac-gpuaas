@@ -146,18 +146,22 @@ echo "DRA stack ready ✅"
 
 ```bash
 oc get resourceslices
-# Expect: 1 slice named like 00000-gpu.nvidia.com-ocp-h200-0-...  (whole-GPU mode)
+# Expect (whole-GPU mode) TWO slices on this node:
+#   00000-gpu.nvidia.com-ocp-h200-0-...             ← your 8 H100 chips (what you claim)
+#   00000-compute-domain.nvidia.com-ocp-h200-0-...  ← multi-node NVLink/IMEX fabric (ignore on 1 node)
 
 oc get deviceclass
 # Auto-created: gpu.nvidia.com, mig.nvidia.com, vfio.gpu.nvidia.com, compute-domain-*.nvidia.com
 
-RS=$(oc get resourceslices -o jsonpath='{.items[0].metadata.name}')
+# Select the GPU slice BY DRIVER — do NOT use .items[0]: the compute-domain slice sorts
+# first (00000-compute-domain… < 00000-gpu…), so .items[0] would show IMEX channels, not GPUs.
+RS=$(oc get resourceslices -o jsonpath='{.items[?(@.spec.driver=="gpu.nvidia.com")].metadata.name}')
 oc get resourceslice "$RS" -o json | jq '{
   node: .spec.nodeName, driver: .spec.driver,
   deviceCount: (.spec.devices|length),
   firstDevice: .spec.devices[0] | {name, attributes, capacity}
 }'
-# Expect deviceCount=8; architecture="Hopper"; productName="NVIDIA H100 80GB HBM3"; capacity.memory≈81559Mi
+# Expect driver="gpu.nvidia.com"; deviceCount=8; architecture="Hopper"; productName="NVIDIA H100 80GB HBM3"; capacity.memory≈81559Mi
 ```
 
 Device attributes are **flat keys** (no `gpu.nvidia.com/` prefix) and memory lives in `.capacity`:
