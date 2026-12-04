@@ -433,6 +433,85 @@ spec:
 Beta in **K8s 1.36**, GA in **1.37**. Until then, device-level maintenance means draining the whole
 node (and the DRA driver last).
 
+### B5. Carve/destroy next to a running tenant does not disturb it — DynamicMIG continuity ✅
+
+> **Validated on:** OCP 4.22.22 / K8s 1.35.9, GPU Operator v26.7.3, DRA stack with
+> `draDriver.featureGates.DynamicMIG=true` (driver 595.91.7 / CUDA 13.2.0), 2026-12-03.
+
+Phase 1 Finding 6 proved DynamicMIG carves a slice on demand and tears it down on release, and §C2
+proved two slices **co-exist** isolated on one chip. Neither tested the operational claim that most
+matters for multi-tenancy: **does carving or destroying one tenant's slice disturb a *different*
+tenant that is already mid-workload?** With the device plugin that operation is a node-global
+`nvidia.com/mig.config` relabel that re-slices the node and orphans its tenants (`../mig/poc.md`
+Finding 3). This measures the DRA equivalent directly.
+
+**Method.** Tenant **A** = a long-running pod on a `1g.10gb` slice emitting a 1-per-second heartbeat
+(`echo HB $(date +%s.%N)`), with `nvidia-smi -L` captured at start and end. While A ran, Tenant **B**
+(a `3g.40gb` pod that runs ~30 s then exits) was **created on demand and then deleted** — run twice:
+once wherever the scheduler placed it (different chip), then **pinned to A's own chip** with a
+`parentUUID` CEL selector. A "disturbance" would surface as a heartbeat gap > ~1 s, a pod restart, or
+a changed MIG UUID on A.
+
+```yaml
+# Variant 2 — pin B to A's physical GPU (same-chip carve beside a live 1g.10gb)
+# A's parentUUID read from its allocated device: GPU-d613b2f6-770a-e09f-6b7e-647dc49e85b6
+selectors:
+  - cel:
+      expression: >
+        has(device.attributes['gpu.nvidia.com'].profile) &&
+        device.attributes['gpu.nvidia.com'].profile == '3g.40gb' &&
+        device.attributes['gpu.nvidia.com'].parentUUID == 'GPU-d613b2f6-770a-e09f-6b7e-647dc49e85b6'
+```
+
+**Heartbeat-gap measurement** (parse A's log, report the max interval and the intervals straddling
+B's create/destroy timestamps):
+```bash
+oc logs tenant-a -n poc-dra-continuity | grep '^HB' | awk '{print $2}' \
+  | awk -v tc=$T_CREATE -v td=$T_DESTROY '
+      {t=$1+0; if(p!=""){d=t-p; if(d>max)max=d; if(p<=tc&&t>=tc)gc=d; if(p<=td&&t>=td)gd=d} p=t}
+      END{printf "max=%.3fs create-straddle=%.3fs destroy-straddle=%.3fs\n",max,gc,gd}'
+```
+
+**Validated result — A was untouched in both variants:**
+
+| Measurement | Variant 1 — B on a **different** chip | Variant 2 — B on the **same** chip as A |
+|---|---|---|
+| A device / MIG UUID | `gpu-0-mig-1g10gb-19-0` / `MIG-b4a2ac50…` | same, unchanged |
+| B placement (parent GPU) | `GPU-202473e9…` (different card) | `GPU-d613b2f6…` (**A's card**) |
+| A pod restarts | 0 | 0 |
+| A MIG UUID start → end | identical | identical |
+| **Max heartbeat gap overall** | **1.005 s** | **1.006 s** |
+| gap straddling B **create** | **1.004 s** | **1.004 s** |
+| gap straddling B **destroy** | **1.004 s** | **1.004 s** |
+| driver `nvidia-smi mig -lgi` after B destroyed | only A's `1g.10gb` present; B's `3g.40gb` gone | only A's `1g.10gb` present; B's `3g.40gb` gone |
+
+Both carve **and** destroy cost A exactly one normal ~1.00 s heartbeat interval — no stall, no
+restart, same slice. **No `mig.config` relabel and no node drain occurred.** The same-chip case is the
+strong result: a `3g.40gb` was carved into free counters on the very H100 A occupied (`1g`+`3g` = 4/7
+compute, 50/80 GB — fits §8's counter model) and later destroyed, and A's `1g.10gb` never flinched.
+
+> **⚠️ One cost, borne by the *new* tenant, not the incumbent:** the same-chip carve took **~77 s**
+> to go `Pending → Running` (vs seconds for a different-chip carve) — the DRA driver needs longer to
+> fit a new MIG instance alongside a live one. A's heartbeat was uninterrupted throughout that window.
+> So on-demand MIG is non-disruptive to running tenants, but a tenant *requesting* a slice that forces
+> a fresh same-chip partition pays a provisioning latency.
+
+> **What "destroy on release" means (validated separately 2026-12-03):** the MIG instance is torn down
+> when the **pod completes**, *not* when the claim object is deleted. On pod termination the claim's
+> `reservedFor` empties → the resourceclaim controller deallocates the claim → `NodeUnprepareResources`
+> → the driver destroys the slice. Confirmed with a **standalone** `ResourceClaim`: within ~20 s of its
+> pod reaching `Succeeded`, `nvidia-smi mig -lgi` was empty and the claim showed empty
+> `allocation`/`reservedFor` **while the claim object still existed** (empty and reusable — a new pod
+> referencing it gets a freshly carved slice). So B's teardown above was actually triggered by B's pod
+> exiting; deleting B's claim was redundant for hardware reclaim. A `ResourceClaimTemplate` claim goes
+> further and is GC'd with the pod; a standalone claim's *object* persists until explicitly deleted.
+
+**GPUaaS implication:** this empirically closes the "re-slicing is disruptive" limitation from
+`../mig/poc.md` Finding 3 and promotes §C2's co-location result from *simultaneous* to *sequential* —
+the entitlement controller can add or remove a tenant's slice, even on silicon another tenant is
+using, without evicting or stalling the incumbent. Isolation remains MIG's (hardware) guarantee; DRA
+supplies the non-disruptive lifecycle.
+
 ---
 
 ## C. Multi-GPU allocation & constraints
@@ -732,6 +811,11 @@ A node is therefore **one mode at a time**: *DynamicMIG* **or** *MPS* **or** pla
 12. **Controller-created pods ≠ admin pods for SCC** — Deployment/Job pods run as the namespace
     default SA and cannot use `hostPath`; the driver-lib mount pattern (§C5) works only for
     admin-applied standalone pods or an SA granted an appropriate SCC.
+13. **On-demand carve/destroy is non-disruptive to a running bystander (§B5, validated 2026-12-03)** —
+    creating and deleting a `3g.40gb` slice next to a live `1g.10gb` tenant, including on the **same
+    chip**, left that tenant untouched (max heartbeat gap ~1.0 s, 0 restarts, unchanged MIG UUID, no
+    `mig.config` relabel, no drain). The only cost is ~77 s provisioning latency for a same-chip
+    carve, paid by the *new* tenant. Empirically closes `../mig/poc.md` Finding 3.
 
 ---
 

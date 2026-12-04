@@ -1133,5 +1133,5 @@ oc get resourceslices -o json | jq '.items[] | select(.spec.driver=="mig.nvidia.
 - [Red Hat Developer — DRA GA in OCP 4.21](https://developers.redhat.com/articles/2026/03/25/dynamic-resource-allocation-goes-ga-red-hat-openshift-421-smarter-gpu)
 - [Red Hat Developer — Multitenant AI inference with DRA](https://developers.redhat.com/articles/2026/08/03/multitenant-ai-inference-dynamic-resource-allocation-openshift)
 - MIG partitioning research: [`../mig/poc.md`](../mig/poc.md)
-- RHOAI 3.5 deployment: [`../mig/rhoai-3.5-deploy.md`](../mig/rhoai-3.5-deploy.md)
+- RHOAI 3.5 deployment: [`../ibmc/rhoai-3.5-deploy.md`](../ibmc/rhoai-3.5-deploy.md)
 - Cluster provisioning: [`../ibmc/openshift-h200-provisioning.md`](../ibmc/openshift-h200-provisioning.md)
