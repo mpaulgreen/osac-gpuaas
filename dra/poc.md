@@ -34,9 +34,9 @@
 - **Always extract `GPUCluster` / `NvidiaDriver` from the CSV `alm-examples`** — do not hand-write them (image digests will be wrong). On this CSV the CR names are **`GPUCluster/gpu-cluster`** and **`NVIDIADriver/gpu-driver`**.
 - **`NvidiaDriver` needs no NGC credentials** — it builds the kernel driver in-cluster via the OCP Driver Toolkit from `quay.io/openshift-release-dev` (already in the OCP pull secret). Do **not** point it at `nvcr.io/nvidia/driver`.
 - **MIG + DRA requires `DynamicMIG: true` in `GPUCluster` AND the `DRAPartitionableDevices` K8s feature gate.** On OCP 4.22 that gate only comes with **`TechPreviewNoUpgrade`**, which is **irreversible and blocks minor/major upgrades**. There is **no "static MIG + DRA" mode** — `mig.nvidia.com` ResourceSlices appear only when `DynamicMIG: true`.
-- **CEL attribute access differs by device type:**
-  - Whole-GPU (`gpu.nvidia.com`): **flat keys**, e.g. `device.attributes["architecture"].string`; memory is in **capacity**: `device.capacity["memory"].value.compareTo(quantity("40000Mi")) >= 0`.
-  - MIG (`mig.nvidia.com`, K8s 1.35): **domain-keyed**, e.g. `device.attributes['gpu.nvidia.com'].profile == '1g.10gb'` — **no `.string`** accessor (1.35 auto-unwraps). A **`has()` guard is mandatory** because whole-GPU devices in the same slice have no `.profile` and CEL panics without it.
+- **CEL attribute access — K8s 1.35 auto-unwraps attribute values.** On this cluster (K8s 1.35), typed attributes are exposed to CEL as native values, so you must **NOT** append `.string` / `.int` / `.version` — doing so throws `CEL runtime error: no such key: string` at schedule time and the pod stays `Pending` (this is the one that bit Phase A). The `.string` form only worked on K8s 1.34 (OCP 4.21). By device type:
+  - Whole-GPU (`gpu.nvidia.com`): **flat keys**, e.g. `device.attributes["architecture"] == "Hopper"` (no `.string`). Memory is in **capacity** (a quantity, not an attribute — it keeps `.value`): `device.capacity["memory"].value.compareTo(quantity("40000Mi")) >= 0`.
+  - MIG (`mig.nvidia.com`): **domain-keyed**, e.g. `device.attributes['gpu.nvidia.com'].profile == '1g.10gb'` (no `.string`). A **`has()` guard is mandatory** because whole-GPU devices in the same slice have no `.profile` and CEL panics without it.
 - **DRA mode drops device-plugin conveniences:** no `nvidia.com/gpu` extended resource, no `nvidia` RuntimeClass, no container toolkit, no GFD, no MIG Manager. Pods needing `nvidia-smi`/NVML must mount the driver libs manually (see A4).
 - **DRA-in-Kueue gap:** Kueue counts `nvidia.com/gpu` (device-plugin units); it cannot account for DRA `ResourceClaim` allocations. Until DRA-in-Kueue ships, you either keep `ClusterPolicy` (for Kueue quota) **or** run `GPUCluster`+DRA — not both.
 
@@ -164,7 +164,7 @@ oc get resourceslice "$RS" -o json | jq '{
 # Expect driver="gpu.nvidia.com"; deviceCount=8; architecture="Hopper"; productName="NVIDIA H100 80GB HBM3"; capacity.memory≈81559Mi
 ```
 
-Device attributes are **flat keys** (no `gpu.nvidia.com/` prefix) and memory lives in `.capacity`:
+Device attributes are **flat keys** (no `gpu.nvidia.com/` prefix) and memory lives in `.capacity`. Note the raw JSON wraps each value (`{"string": "Hopper"}`), but in **CEL on K8s 1.35 these auto-unwrap** — reference them without the type suffix (`device.attributes["architecture"] == "Hopper"`, not `.string`):
 
 ```json
 {
@@ -193,7 +193,7 @@ spec:
     - cel:
         expression: >
           device.driver == "gpu.nvidia.com" &&
-          device.attributes["architecture"].string == "Hopper"
+          device.attributes["architecture"] == "Hopper"
 EOF
 
 # Any GPU with >= 40GB
