@@ -240,7 +240,7 @@ oc wait pod/dra-test -n poc4-dra --for=condition=Ready --timeout=120s
 oc logs -n poc4-dra dra-test            # GPU 0: NVIDIA H100 80GB HBM3 (UUID …) / DRA allocation SUCCESS
 oc get resourceclaim h100-claim -n poc4-dra -o jsonpath='{.status.allocation.devices.results[0].device} reservedFor={.status.reservedFor[0].name}{"\n"}'
 # Expect: gpu-3 (or similar) reservedFor=dra-test   ← inspect WHILE Running
-oc delete pod dra-test resourceclaim h100-claim -n poc4-dra     # cleanup when done
+oc delete pod/dra-test resourceclaim/h100-claim -n poc4-dra     # cleanup when done (slash form: mixed kinds in one command)
 ```
 
 > **Release semantics — why `.status.allocation` can read empty.** DRA allocates the device when the pod is **scheduled** and releases it when the **last pod using the claim stops**. With a short-lived pod (`restartPolicy: Never` + a few-second command), the claim deallocates the moment the pod `Completed`, so `.status.allocation`/`.status.reservedFor` snap back to empty (`{}`) — the claim object persists, empty and reusable. That is why the pod above holds with `sleep 300`: query **while Running**. A `ResourceClaimTemplate` instead gives one auto-generated claim per pod, GC'd with the pod (§C5).
@@ -249,7 +249,8 @@ oc delete pod dra-test resourceclaim h100-claim -n poc4-dra     # cleanup when d
 ### A5. `firstAvailable` — graceful degradation (O1 flex)
 
 ```bash
-# Flat entries: name + deviceClassName + count (no 'exactly' nesting)
+# Flat entries: name + deviceClassName + count (no 'exactly' nesting). Allocation happens when a pod
+# consumes the claim, so apply a pod too and read which subrequest won.
 cat <<'EOF' | oc apply -f -
 apiVersion: resource.k8s.io/v1
 kind: ResourceClaim
@@ -261,9 +262,22 @@ spec:
         firstAvailable:
           - {name: prefer-h100,  deviceClassName: nvidia-h100,     count: 1}
           - {name: fallback-any, deviceClassName: gpu-large-memory, count: 1}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: fa-test, namespace: poc4-dra}
+spec:
+  containers:
+    - {name: c, image: registry.access.redhat.com/ubi9/ubi-micro, command: ["sh","-c","sleep 60"], resources: {claims: [{name: gpu}]}}
+  resourceClaims: [{name: gpu, resourceClaimName: preferred-gpu}]
+  restartPolicy: Never
 EOF
+sleep 10
+oc get resourceclaim preferred-gpu -n poc4-dra -o jsonpath='{range .status.allocation.devices.results[*]}request={.request} device={.device}{"\n"}{end}'
+# Expect (validated 2026-12-04): request=gpu/prefer-h100 device=gpu-N
+oc delete pod/fa-test resourceclaim/preferred-gpu -n poc4-dra
 ```
-Scheduler picks `prefer-h100` first (kubelet-plugin log `[gpu/prefer-h100] … gpu-N`) — the O1 "want H100, accept a fallback" contract, no tenant hardware awareness. On this homogeneous 8×H100 node both options resolve to H100s, so this proves the **priority mechanism**; a true cross-SKU downgrade needs heterogeneous hardware or H100 exhaustion.
+The allocation records `request=gpu/prefer-h100` — the scheduler took the first subrequest — the O1 "want H100, accept a fallback" contract, no tenant hardware awareness. (A consumer-only pod like this needs **no** library mount; use the `nvidia-smi`/hostPath form only when the workload actually calls NVML.) On this homogeneous 8×H100 node both options resolve to H100s, so this proves the **priority mechanism**; a true cross-SKU downgrade needs heterogeneous hardware or H100 exhaustion.
 
 **Stage 1 proves:** I1 Serve (whole-GPU attribute scheduling), O1 flex, structured inventory. All on the **default FeatureSet** — nothing irreversible.
 
@@ -358,7 +372,14 @@ spec:
     gpu.nvidia.com.deviceclass.resource.k8s.io/devices: "2"   # ≤ 2 whole GPUs
     count/resourceclaims.resource.k8s.io: "3"                 # ≤ 3 claim objects
 ```
-A `count: 2` claim is admitted; `count: 3` is **rejected at admission**. The dotted key works verbatim despite the dots in the DeviceClass name; the device count is charged **at claim creation** (before any pod binds), so a tenant can't over-request even speculatively.
+A `count: 2` claim is admitted; `count: 3` is **rejected at admission** (`exceeded quota … used: …=2, limited: …=2`) — validated live 2026-12-04. The device count is charged **at claim creation** (before any pod binds — confirmed: `used` reads `2` with no pod scheduled), so a tenant can't over-request even speculatively.
+
+> **⚠️ The quota key's DeviceClass must match the DeviceClass the claim uses.** The key is
+> `<deviceclass-name>.deviceclass.resource.k8s.io/devices` (the dotted key works verbatim even though
+> `gpu.nvidia.com` itself contains dots). A quota keyed on `gpu.nvidia.com` does **not** count claims that
+> request a custom class like `nvidia-h100` — they slip through and `used` stays `0`. Key the quota on the
+> exact class your tenants claim (e.g. `nvidia-h100.deviceclass.resource.k8s.io/devices`), or cap each
+> class you expose. `count/resourceclaims.resource.k8s.io` caps claim *objects* regardless of class.
 
 #### B2. Admin access — privileged inspection, namespace-gated ✅ (Beta, on)
 
@@ -619,13 +640,17 @@ Matches the base ClusterPolicy in [`../ibmc/openshift-h200-provisioning.md`](../
 
 ## Validation provenance
 
-The mechanics in Stages 2–3 were validated on **prior OCP 4.21/4.22 clusters (since deleted)** — whole-GPU
-on 4.21; DynamicMIG, the Phase-2 sharing/quota/multi-GPU matrix, the counter model, and the carve/destroy
-continuity test on a locked 4.22 cluster (GPU Operator v26.7.2/26.7.3). **Stage 1 (whole-GPU DRA) has been
-re-run live on THIS cluster** (2026-12-04): migration, ResourceSlices, corrected CEL DeviceClasses,
-whole-H100 claim + pod, and `firstAvailable`. Stages 2–3 are to be re-run here from the clean baseline;
-figures (e.g. the ~1.0 s heartbeat gap, ~77 s same-chip carve, driver `595.91.7`) are the prior-cluster
-results and should be re-confirmed.
+**Stage 1 and all of Stage 2 (everything before the GATE) were re-run live on THIS cluster on 2026-12-04**
+(GPU Operator v26.7.3, DRA driver v0.5.1) and pass end-to-end:
+- **Stage 1** — by-driver slice select (8 Hopper devices), `nvidia-h100`/`gpu-large-memory` DeviceClasses, whole-H100 claim+pod (`DRA allocation SUCCESS`), `firstAvailable` (`request=gpu/prefer-h100`).
+- **Stage 2A** — time-slicing (both containers same GPU UUID, needs `TimeSlicingSettings`) and MPS (same chip + `mps-control-daemon`, needs `MPSSupport` with DynamicMIG off).
+- **Stage 2B** — ResourceQuota (`count:2` admitted / `count:3` rejected, charged at creation — key must match the claim's DeviceClass), admin-access (labeled accept / unlabeled reject), no-preemption (all-8 hog not evicted, high-prio stays Pending).
+- **Stage 2C** — `count:2` (2 distinct chips), `matchAttribute numaNode` + domain-split `numaNode` CEL (both NUMA-0), `pcieRoot` match unschedulable (negative), ResourceClaimTemplate at Deployment `replicas:3` (3 owner-referenced claims, GC'd on scale-to-0). The node splits NUMA 4/4 with distinct PCIe roots exactly as documented.
+- **Blocked items** A3/B4/D1 confirmed non-functional here (gate off): `DeviceTaintRule` CRD absent; `extendedResourceName` / consumable `capacity` fields accepted-but-pruned.
+
+**Stage 3 (post-GATE: DynamicMIG, MIG co-location, continuity, counter model) was NOT run** — it needs the
+irreversible gate. Its figures (specific device names, the ~1.0 s heartbeat gap, ~77 s same-chip carve,
+driver `595.91.7`) are **prior-cluster** results, to be re-confirmed after the gate.
 
 ---
 
