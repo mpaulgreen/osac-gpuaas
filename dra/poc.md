@@ -34,9 +34,11 @@
 - **Always extract `GPUCluster` / `NvidiaDriver` from the CSV `alm-examples`** — do not hand-write them (image digests will be wrong). On this CSV the CR names are **`GPUCluster/gpu-cluster`** and **`NVIDIADriver/gpu-driver`**.
 - **`NvidiaDriver` needs no NGC credentials** — it builds the kernel driver in-cluster via the OCP Driver Toolkit from `quay.io/openshift-release-dev` (already in the OCP pull secret). Do **not** point it at `nvcr.io/nvidia/driver`.
 - **MIG + DRA requires `DynamicMIG: true` in `GPUCluster` AND the `DRAPartitionableDevices` K8s feature gate.** On OCP 4.22 that gate only comes with **`TechPreviewNoUpgrade`**, which is **irreversible and blocks minor/major upgrades**. There is **no "static MIG + DRA" mode** — `mig.nvidia.com` ResourceSlices appear only when `DynamicMIG: true`.
-- **CEL attribute access — K8s 1.35 auto-unwraps attribute values.** On this cluster (K8s 1.35), typed attributes are exposed to CEL as native values, so you must **NOT** append `.string` / `.int` / `.version` — doing so throws `CEL runtime error: no such key: string` at schedule time and the pod stays `Pending` (this is the one that bit Phase A). The `.string` form only worked on K8s 1.34 (OCP 4.21). By device type:
-  - Whole-GPU (`gpu.nvidia.com`): **flat keys**, e.g. `device.attributes["architecture"] == "Hopper"` (no `.string`). Memory is in **capacity** (a quantity, not an attribute — it keeps `.value`): `device.capacity["memory"].value.compareTo(quantity("40000Mi")) >= 0`.
-  - MIG (`mig.nvidia.com`): **domain-keyed**, e.g. `device.attributes['gpu.nvidia.com'].profile == '1g.10gb'` (no `.string`). A **`has()` guard is mandatory** because whole-GPU devices in the same slice have no `.profile` and CEL panics without it.
+- **CEL attribute access — all NVIDIA attributes are domain-keyed under `gpu.nvidia.com`, and K8s 1.35 auto-unwraps the value.** Correct form (runtime-verified on this cluster): `device.attributes["gpu.nvidia.com"].architecture == "Hopper"`. Two traps, both leave the pod `Pending` with a scheduler error:
+  - A **bare attribute key** — `device.attributes["architecture"]` — is read as a (non-existent) *domain*, so it resolves to a map; `== "Hopper"` fails to compile (`no matching overload for '_==_' applied to '(map(string, any), string)'`) and `["architecture"].string` fails at schedule time (`CEL runtime error: no such key: string`). This is what bit Phase A; the flat-key/`.string` form only worked on K8s 1.34 (OCP 4.21).
+  - A trailing **`.string` / `.int` / `.version`** type accessor — K8s 1.35 already auto-unwraps the value, so the suffix errors. Omit it.
+  - **Capacity is the exception** — it is flat (not domain-keyed) and keeps `.value`: `device.capacity["memory"].value.compareTo(quantity("40000Mi")) >= 0`.
+  - MIG uses the same domain-keyed form plus a **mandatory `has()` guard**: `has(device.attributes['gpu.nvidia.com'].profile) && device.attributes['gpu.nvidia.com'].profile == '1g.10gb'` — whole-GPU devices in the same slice have no `.profile`.
 - **DRA mode drops device-plugin conveniences:** no `nvidia.com/gpu` extended resource, no `nvidia` RuntimeClass, no container toolkit, no GFD, no MIG Manager. Pods needing `nvidia-smi`/NVML must mount the driver libs manually (see A4).
 - **DRA-in-Kueue gap:** Kueue counts `nvidia.com/gpu` (device-plugin units); it cannot account for DRA `ResourceClaim` allocations. Until DRA-in-Kueue ships, you either keep `ClusterPolicy` (for Kueue quota) **or** run `GPUCluster`+DRA — not both.
 
@@ -164,7 +166,7 @@ oc get resourceslice "$RS" -o json | jq '{
 # Expect driver="gpu.nvidia.com"; deviceCount=8; architecture="Hopper"; productName="NVIDIA H100 80GB HBM3"; capacity.memory≈81559Mi
 ```
 
-Device attributes are **flat keys** (no `gpu.nvidia.com/` prefix) and memory lives in `.capacity`. Note the raw JSON wraps each value (`{"string": "Hopper"}`), but in **CEL on K8s 1.35 these auto-unwrap** — reference them without the type suffix (`device.attributes["architecture"] == "Hopper"`, not `.string`):
+In the raw ResourceSlice JSON the attributes appear as **bare keys** with a typed wrapper (`architecture: {"string":"Hopper"}`). But in **CEL** these NVIDIA attributes are grouped under the `gpu.nvidia.com` **domain** and auto-unwrap, so you reference them as `device.attributes["gpu.nvidia.com"].architecture` (no bare key, no `.string`). Memory is a **capacity** entry (flat, keeps `.value`), not an attribute:
 
 ```json
 {
@@ -193,7 +195,7 @@ spec:
     - cel:
         expression: >
           device.driver == "gpu.nvidia.com" &&
-          device.attributes["architecture"] == "Hopper"
+          device.attributes["gpu.nvidia.com"].architecture == "Hopper"
 EOF
 
 # Any GPU with >= 40GB
