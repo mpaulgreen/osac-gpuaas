@@ -1,8 +1,8 @@
-# DRA for GPUs on OpenShift — PoC Runbook
+# DRA for GPUs on OpenShift — Progressive PoC & Reference
 
-> **TL;DR:** DRA provides attribute-based GPU scheduling; MIG provides hardware isolation. Together they enable fine-grained multi-tenant GPU allocation without node-level label management. The full DRA stack replaces `ClusterPolicy` with TWO CRs — `NvidiaDriver` (kernel driver, built in-cluster by the OCP Driver Toolkit, no NGC credentials) + `GPUCluster` (DRA driver + DCGM). Switching `ClusterPolicy` → this stack is a **one-way migration**. This cluster is already at the DRA-capable baseline (OCP 4.22.22, GPU Operator v26.7.3) and currently runs `ClusterPolicy` (device plugin) — so the PoC starts by migrating.
+> **TL;DR:** DRA provides attribute-based GPU scheduling; MIG provides hardware isolation. Together they enable fine-grained multi-tenant GPU allocation without node-level label management. The full DRA stack replaces `ClusterPolicy` with TWO CRs — `NvidiaDriver` (kernel driver, built in-cluster by the OCP Driver Toolkit, no NGC credentials) + `GPUCluster` (DRA driver + DCGM); switching `ClusterPolicy` → this stack is a **one-way migration**. This guide is a single progressive path on **this** cluster (OCP 4.22.22, GPU Operator v26.7.3): it is **already migrated to the DRA stack in whole-GPU mode**, so you start at Stage 1, run all the **gate-independent** multi-tenant work (Stage 2) on the still-upgradeable cluster, and cross the **irreversible `TechPreviewNoUpgrade` gate** only when you want MIG-on-DRA (Stage 3).
 
-**GPUaaS connection**: DRA is the discovery and selection layer beneath the entitlement controller. ResourceSlices replace manual GPU counting. DeviceClasses map to SKU tiers. ResourceClaims are what workloads submit. MIG + DRA together replace the global node-label management that makes MIG operationally painful at scale.
+**GPUaaS connection**: DRA is the discovery and selection layer beneath the entitlement controller. ResourceSlices replace manual GPU counting; DeviceClasses map to SKU tiers; ResourceClaims are what workloads submit. Stage 1 answers "can the scheduler pick the right device?"; Stage 2 answers the operator questions — "can two tenants safely *share* one GPU, can I *cap* a tenant, can I allocate *multiple* GPUs with topology constraints, how does DRA coexist with the `nvidia.com/gpu` world Kueue/RHOAI still speak?"; Stage 3 adds MIG hardware isolation on top, carved on demand.
 
 ---
 
@@ -11,181 +11,175 @@
 | Aspect | Value |
 |---|---|
 | OCP / K8s | **4.22.22 / 1.35.9** |
-| GPU Operator | **v26.7.3** (channel `v26.7`) — **already at the DRA-capable version; no upgrade step needed** |
-| GPU stack now | **`ClusterPolicy` `gpu-cluster-policy` — `ready`** (device-plugin mode), `nvidia.com/gpu: 8`, driver **595.91.07** |
-| GPUCluster / NvidiaDriver | none |
-| DeviceClasses / ResourceSlices | **0 / 0** (DRA driver not running yet) |
-| FeatureSet | **default (empty)** — `TechPreviewNoUpgrade` **NOT** set |
-| DRA API | present: `deviceclasses`, `resourceclaims`, `resourceclaimtemplates`, `resourceslices` (`resource.k8s.io/v1`, GA) |
-| Also installed | cert-manager (TLS) + RHOAI 3.5.4 — independent of DRA; note that RHOAI/KServe also consume GPUs if you run model serving during the PoC |
-| Node | 1× `gx3d-160x1792x8h100` (`ocp-h200-0`), 8 × H100 80GB HBM3 |
+| GPU Operator | **v26.7.3** (channel `v26.7`) — already at the DRA-capable version |
+| GPU stack now | **`GPUCluster` `gpu-cluster` + `NVIDIADriver` `gpu-driver` (DRA), whole-GPU mode** — migrated from ClusterPolicy 2026-12-04 |
+| Inventory | `gpu.nvidia.com` ResourceSlice (8 × H100 devices) + `compute-domain.nvidia.com` (2, multi-node NVLink — unused on 1 node) |
+| `nvidia.com/gpu` | **gone** in DRA mode (also no toolkit / GFD / MIG Manager / `nvidia` RuntimeClass) |
+| Driver | 595.91.07, rebuilt in-cluster via OCP DTK |
+| **FeatureSet** | **default (empty)** — `TechPreviewNoUpgrade` **NOT set** |
+| `DynamicMIG` | **off** → no `mig.nvidia.com` slice yet |
+| DeviceClasses | auto only: `gpu.nvidia.com`, `mig.nvidia.com`, `vfio.gpu.nvidia.com`, `compute-domain-*` |
+| Node | 1 × `gx3d-160x1792x8h100` (`ocp-h200-0`), 8 × H100 80GB HBM3 |
 
-**What this means:** the old guide's "upgrade GPU Operator to v26.7" step does **not** apply — we're already there. The PoC begins directly at the `ClusterPolicy` → `GPUCluster`+`NvidiaDriver` migration.
+> **Login:** `source ~/.ibmcloud-h200-env && export KUBECONFIG="$INSTALL_DIR/auth/kubeconfig"`
 
-> The mechanics in this runbook were validated on prior OCP 4.21/4.22 clusters (since deleted). They are
-> being re-run here from the clean baseline above. The carve/destroy **continuity** experiment lives in
-> [`phase2.md`](./phase2.md).
-
----
-
-## Key constraints & gotchas (read before you start)
-
-- **`ClusterPolicy` and `GPUCluster` are mutually exclusive — one-way.** You must `oc delete clusterpolicy gpu-cluster-policy` before `GPUCluster` can apply. Both CRs are effectively irreversible once created; migrating back means deleting the DRA CRs and recreating `ClusterPolicy` (see Full Cleanup).
-- **Always extract `GPUCluster` / `NvidiaDriver` from the CSV `alm-examples`** — do not hand-write them (image digests will be wrong). On this CSV the CR names are **`GPUCluster/gpu-cluster`** and **`NVIDIADriver/gpu-driver`**.
-- **`NvidiaDriver` needs no NGC credentials** — it builds the kernel driver in-cluster via the OCP Driver Toolkit from `quay.io/openshift-release-dev` (already in the OCP pull secret). Do **not** point it at `nvcr.io/nvidia/driver`.
-- **MIG + DRA requires `DynamicMIG: true` in `GPUCluster` AND the `DRAPartitionableDevices` K8s feature gate.** On OCP 4.22 that gate only comes with **`TechPreviewNoUpgrade`**, which is **irreversible and blocks minor/major upgrades**. There is **no "static MIG + DRA" mode** — `mig.nvidia.com` ResourceSlices appear only when `DynamicMIG: true`.
-- **CEL attribute access — all NVIDIA attributes are domain-keyed under `gpu.nvidia.com`, and K8s 1.35 auto-unwraps the value.** Correct form (runtime-verified on this cluster): `device.attributes["gpu.nvidia.com"].architecture == "Hopper"`. Two traps, both leave the pod `Pending` with a scheduler error:
-  - A **bare attribute key** — `device.attributes["architecture"]` — is read as a (non-existent) *domain*, so it resolves to a map; `== "Hopper"` fails to compile (`no matching overload for '_==_' applied to '(map(string, any), string)'`) and `["architecture"].string` fails at schedule time (`CEL runtime error: no such key: string`). This is what bit Phase A; the flat-key/`.string` form only worked on K8s 1.34 (OCP 4.21).
-  - A trailing **`.string` / `.int` / `.version`** type accessor — K8s 1.35 already auto-unwraps the value, so the suffix errors. Omit it.
-  - **Capacity is the exception** — it is flat (not domain-keyed) and keeps `.value`: `device.capacity["memory"].value.compareTo(quantity("40000Mi")) >= 0`.
-  - MIG uses the same domain-keyed form plus a **mandatory `has()` guard**: `has(device.attributes['gpu.nvidia.com'].profile) && device.attributes['gpu.nvidia.com'].profile == '1g.10gb'` — whole-GPU devices in the same slice have no `.profile`.
-- **DRA mode drops device-plugin conveniences:** no `nvidia.com/gpu` extended resource, no `nvidia` RuntimeClass, no container toolkit, no GFD, no MIG Manager. Pods needing `nvidia-smi`/NVML must mount the driver libs manually (see A4).
-- **DRA-in-Kueue gap:** Kueue counts `nvidia.com/gpu` (device-plugin units); it cannot account for DRA `ResourceClaim` allocations. Until DRA-in-Kueue ships, you either keep `ClusterPolicy` (for Kueue quota) **or** run `GPUCluster`+DRA — not both.
+This means **Stage 1 (migration to whole-GPU DRA) is already done** — you resume at verifying it and
+exercising claims. The decisive fact for ordering the rest: `TechPreviewNoUpgrade` is **purely additive**
+(it enables `DRAPartitionableDevices` and permanently blocks upgrades — it removes no capability), so
+**Stage 2 runs now** on the upgradeable cluster and only **Stage 3** needs the irreversible gate.
 
 ---
 
-## Architecture
+## 1. The DRA mental model
+
+Five ideas carry the whole system.
+
+1. **Drivers publish inventory; the scheduler shops from it.** The NVIDIA DRA driver (`gpu.nvidia.com` + `mig.nvidia.com`) enumerates hardware per node into **`ResourceSlice`** objects — one logical *device* per entry, each with structured **attributes** (architecture, product, UUID, MIG `profile`, …) and **capacity** (memory, engines). This is the *only* place the scheduler learns what exists — no node labels, no device-plugin counts.
+2. **Admins define categories; CEL is the query language.** A **`DeviceClass`** is a named category with CEL *selectors* over device attributes ("any `Hopper` GPU", "a `mig.nvidia.com` device whose `profile == '1g.10gb'`"). DeviceClasses are cluster-scoped, authored by admin/driver.
+3. **Workloads request; they never name hardware.** A **`ResourceClaim`** asks for devices by `DeviceClass` (+ optional per-request CEL), with a `count` or `allocationMode: All`. A **`ResourceClaimTemplate`** stamps one claim *per pod* (GC'd with the pod) — the right choice for Deployments/Jobs; a standalone `ResourceClaim` is shared and lives until deleted.
+4. **Allocation happens at pod-scheduling time, atomically, and is not preemptible.** The scheduler picks a node satisfying *all* of a pod's claims at once (delayed / `WaitForFirstConsumer`), writes `status.allocation`, and records the pod in `status.reservedFor` (max **256** consumers). **The scheduler does not preempt DRA devices** — a higher-priority pod needing a busy GPU stays `Pending` until it frees. The single most important fairness fact for multi-tenant design (§B3).
+5. **Vendor knobs ride in opaque config.** Anything Kubernetes doesn't understand — sharing strategy, MPS thread %, MIG hints — travels in a `config[].opaque` block keyed to the driver (`driver: gpu.nvidia.com`, `kind: GpuConfig`); kube passes it through, the driver wires the device into the container via CDI.
 
 ```
-  ┌─────────────────────────────────────────────────────────────┐
-  │                        DRA Data Flow                          │
-  │  GPU Operator v26.7 (GPUCluster + NvidiaDriver)               │
-  │  ┌──────────────────┐    publishes    ┌───────────────────┐   │
-  │  │  NVIDIA DRA       │───────────────▶│   ResourceSlice    │   │
-  │  │  kubelet plugin   │                │   (per node;       │   │
-  │  │  gpu.nvidia.com / │                │    devices =       │   │
-  │  │  mig.nvidia.com   │                │    GPUs / MIG)     │   │
-  │  └──────────────────┘                │  - uuid, product,  │   │
-  │                                       │    arch, memory,   │   │
-  │  DeviceClasses (admin CEL)            │    profile …       │   │
-  │  ┌──────────────────┐                └────────┬──────────┘   │
-  │  │ gpu.nvidia.com   │◀───selector─────────────┘               │
-  │  │ mig.nvidia.com   │                                          │
-  │  └──────────────────┘        ┌───────────────────┐            │
-  │  ResourceClaim (workload) ──▶│ Scheduler evals CEL│──▶ Pod gets │
-  │                              │ against slices     │    device   │
-  │                              └───────────────────┘            │
-  └─────────────────────────────────────────────────────────────┘
-
-  DeviceClasses auto-created by GPU Operator v26.7:
-    gpu.nvidia.com   — whole H100 chips
-    mig.nvidia.com   — MIG slice instances (profile + parentUUID)
-    vfio.gpu.nvidia.com, compute-domain-*.nvidia.com
-
-  Key shift:
-    Device Plugin: "I need 1 nvidia.com/gpu"          — count-based
-    DRA:           "I need 1 GPU where memory>=40Gi and arch==Hopper" — attribute-based
+  Admin ──defines──▶ DeviceClass (CEL)           Driver ──publishes──▶ ResourceSlice (devices+attrs)
+                          │                                                   │
+  Tenant ──submits──▶ ResourceClaim ──┐                                       ▼
+       (DeviceClass + CEL + count)    ▼                 ┌──────── kube-scheduler ────────┐
+                                                        │ evaluate CEL over slice devices │
+                                                        │ pick node satisfying ALL claims │
+                                                        │ write allocation + reservedFor  │
+                                                        └───────────────┬─────────────────┘
+                                                                        ▼
+                                        kubelet + DRA driver prepare device (CDI) ─▶ Pod runs
 ```
+
+**Lifecycle corollaries.** Template-generated claims are deleted when the pod ends; a standalone claim persists until the last reservation clears. When draining the node, **drain the DRA driver last** — drained before the claim-holding pods, it cannot *un-prepare* devices.
+
+---
+
+## 2. Feature-gate maturity — and what is actually on *this* cluster
+
+DRA is a GA *core* plus a dozen sub-features at different maturities, split across **two gate systems**:
+Kubernetes feature gates (set by the OCP FeatureSet) and **NVIDIA DRA driver** gates (set via
+`GPUCluster.spec.draDriver.featureGates`, rendered as the driver's `FEATURE_GATES` env).
+
+**This cluster is on the default FeatureSet — `DRAPartitionableDevices` is NOT on yet.** The table's
+middle column is what that costs you today:
+
+| K8s gate / capability | Stage in 1.35 | Reachable here | Notes |
+|---|---|---|---|
+| `DynamicResourceAllocation` (core `resource.k8s.io/v1`) | **GA, locked-on** | ✅ now | the whole framework |
+| `DRAAdminAccess` (privileged inspect) | **Beta, on** | ✅ now | operator troubleshooting (§B2) |
+| `DRAPrioritizedList` (`firstAvailable`) | **Beta, on** | ✅ now | graceful degradation (§A5) |
+| `DRAResourceClaimDeviceStatus` | **Beta, on** | ✅ now | observability |
+| `DRAPartitionableDevices` (counters → DynamicMIG) | **Alpha** | ⏳ **only after the gate** | MIG-on-DRA (Stage 3); bundled into `TechPreviewNoUpgrade` |
+| `DRADeviceTaints` / `DRADeviceTaintRules` | **Alpha** | ❌ **never on 4.22** | would drain one GPU/slice (§B4) |
+| `DRAExtendedResource` (classic limits ↔ DRA) | **Alpha** | ❌ **never on 4.22** | the Kueue bridge (§D1) |
+| `DRAConsumableCapacity` (fractional share) | **Alpha** | ❌ **never on 4.22** | independent-pod sharing (§A3), `distinctAttribute` (§C2) |
+| `DRADeviceBindingConditions` | **Alpha** | ❌ never on 4.22 | fabric-attached devices (N/A for local GPUs) |
+
+> **"Never on 4.22" vs "after the gate":** enabling an individual alpha gate needs the `CustomNoUpgrade`
+> FeatureSet. `TechPreviewNoUpgrade` bundles exactly **one** DRA alpha gate — `DRAPartitionableDevices` —
+> and is **irreversible**: once set it **cannot** be switched to `CustomNoUpgrade`
+> (`spec.featureSet ... may not be changed`). So the other alpha gates can **never** be turned on here —
+> they are documented with manifests + roadmap, not executed. Setting `TechPreviewNoUpgrade` is the
+> Stage-3 gate; until then even `DRAPartitionableDevices` is off:
+> ```bash
+> oc get featuregate cluster -o jsonpath='{.spec.featureSet}'                 # (empty today)
+> oc get featuregate cluster -o jsonpath='{.status.featureGates[0].enabled[*].name}' | tr ' ' '\n' | grep DRA
+> #   (no DRAPartitionableDevices today; appears only after the gate)
+> ```
+
+### NVIDIA DRA driver gates (`GPUCluster.spec.draDriver.featureGates`) — independent of the K8s FeatureSet
+
+| Driver gate | Stage | Needs K8s gate? | Notes / exclusivity |
+|---|---|---|---|
+| (base) whole-GPU + existing-MIG allocation | **GA** | no | always on |
+| time-slicing via shared claim | **GA** | no | whole-GPU only; **no-op on MIG** |
+| `TimeSlicingSettings` (custom/any interval on v26.7.3) | alpha driver gate | **no** | runnable now — see §A1 |
+| `MPSSupport` | alpha driver gate | **no** | runnable now; **⊥ DynamicMIG**, **⊥ time-slicing** |
+| `DynamicMIG` | alpha driver gate | **yes — `DRAPartitionableDevices`** | Stage 3; **⊥ MPSSupport** |
+| `ConsumableShares` | alpha driver gate | yes — `DRAConsumableCapacity` (never here) | blocked (§A3) |
+| `PassthroughSupport` (VFIO), `NVMLDeviceHealthCheck` | alpha | — | both ⊥ DynamicMIG; out of scope |
+
+**Mutual-exclusivity map:** `DynamicMIG ⊥ {MPSSupport, PassthroughSupport, NVMLDeviceHealthCheck}` ·
+`MPS ⊥ time-slicing` (MPS needs `EXCLUSIVE_PROCESS`, time-slicing needs `DEFAULT`) · time-slicing is a
+no-op on MIG · MPS rejected under `ConsumableShares`. A node is therefore **one mode at a time** —
+*DynamicMIG* **or** *MPS* **or** plain whole-GPU (+time-slicing): a node-pool design decision, not per-pod (§10).
+
+**Why this orders the guide:** the two driver gates that need no K8s gate (`TimeSlicingSettings`,
+`MPSSupport`) plus all the GA/Beta features are **Stage 2 — runnable now**. Only `DynamicMIG` needs the
+irreversible `DRAPartitionableDevices`, so it is **Stage 3 — after the gate**.
+
+---
+
+## 3. Key constraints & gotchas (read before you start)
+
+- **`ClusterPolicy` and `GPUCluster` are mutually exclusive — one-way.** `oc delete clusterpolicy gpu-cluster-policy` before `GPUCluster` applies; both CRs are effectively irreversible once created (migrate back only via Full Cleanup, §15). *(Already done on this cluster.)*
+- **Always extract `GPUCluster` / `NvidiaDriver` from the CSV `alm-examples`** — don't hand-write them (image digests will be wrong). CR names on this CSV: **`GPUCluster/gpu-cluster`**, **`NVIDIADriver/gpu-driver`**.
+- **`NvidiaDriver` needs no NGC credentials** — it builds the kernel driver in-cluster via the OCP Driver Toolkit from `quay.io/openshift-release-dev`. Do **not** point it at `nvcr.io/nvidia/driver-rhel9`.
+- **CEL attribute access is domain-keyed and auto-unwrapped on K8s 1.35** (this is the #1 trap). NVIDIA attributes live under the `gpu.nvidia.com` domain; standard ones under `resource.kubernetes.io`:
+  - Correct: `device.attributes["gpu.nvidia.com"].architecture == "Hopper"` — runtime-verified. A **bare key** (`device.attributes["architecture"]`) is read as a non-existent *domain* (fails to compile / `no such key: string` at schedule time); a trailing **`.string` / `.int` / `.version`** also fails (1.35 already unwrapped). This differs from the *raw ResourceSlice JSON*, which is flat (`.attributes.architecture.string`) — JSON is flat, **CEL is always domain-split**.
+  - **Capacity is the exception** — flat, keeps `.value`: `device.capacity["memory"].value.compareTo(quantity("40000Mi")) >= 0`.
+  - **MIG** uses the same domain-keyed form plus a **mandatory `has()` guard** (whole-GPU devices in the same slice have no `.profile`): `has(device.attributes['gpu.nvidia.com'].profile) && device.attributes['gpu.nvidia.com'].profile == '1g.10gb'`.
+  - **Standard attributes are domain-split too**, and `has()` must guard the **field**, not the map index: `has(device.attributes['resource.kubernetes.io'].numaNode) && device.attributes['resource.kubernetes.io'].numaNode == 0` (guarding `['resource.kubernetes.io/numaNode']` is a compile error).
+- **DRA mode drops device-plugin conveniences:** no `nvidia.com/gpu` extended resource, no `nvidia` RuntimeClass, no toolkit, no GFD, no MIG Manager. Pods needing `nvidia-smi`/NVML mount the driver libs manually: `hostPath: /run/nvidia/driver/usr/lib` → `/usr/local/nvidia/lib` + `LD_LIBRARY_PATH`.
+- **SCC gotcha for controller-created pods:** admin-applied standalone pods can use the `privileged` SCC (so the `hostPath` lib mount works). **Deployment/Job pods** run as the namespace default ServiceAccount and are rejected (`hostPath volumes are not allowed`). For those, drop the mount (CUDA-runtime images that `LD_LIBRARY_PATH` into injected CDI libs don't need it) or grant the SA an SCC (`oc adm policy add-scc-to-user hostmount-anyuid -z <sa>`).
+- **No DRA preemption** — priority does not evict DRA holders (§B3); fairness needs quota/admission + reserved capacity.
+- **`distinctAttribute` (device spread) is blocked here** — schema-present but apiserver-pruned; gated by `DRAConsumableCapacity` (alpha, never on 4.22). Only `matchAttribute` runs (§C2).
+- **`DynamicMIG` required for all MIG+DRA** — `mig.nvidia.com` ResourceSlices appear only when `DynamicMIG: true`; there is no separate "static MIG + DRA" mode.
 
 ---
 
 # Step-by-step PoC
 
-Run everything with:
-
-```bash
-source ~/.ibmcloud-h200-env
-export KUBECONFIG="$INSTALL_DIR/auth/kubeconfig"
-```
-
-The PoC is in two phases. **Phase A (whole-GPU DRA)** needs no irreversible change and is reversible via
-Full Cleanup. **Phase B (MIG + DynamicMIG)** sits behind the irreversible `TechPreviewNoUpgrade` gate —
-only cross it if you need MIG slicing.
+The stages are ordered so everything **gate-free** happens before the **irreversible** gate.
 
 ---
 
-## Phase 0 — Verify the starting point
+## Stage 0 — verify the starting point
 
 ```bash
-# DRA API is built into OCP core (not CRDs) — use api-resources, not `oc get crd`
-oc api-resources | grep resource.k8s.io
-# Expect: deviceclasses, resourceclaims, resourceclaimtemplates, resourceslices (all resource.k8s.io/v1)
-
-oc get clusterpolicy gpu-cluster-policy -o jsonpath='{.status.state}{"\n"}'   # ready
-oc get resourceslices        # No resources found (device plugin, not DRA, is active)
-oc get node ocp-h200-0 -o jsonpath='{.status.allocatable.nvidia\.com/gpu}{"\n"}'  # 8
-
-oc create namespace poc4-dra
+source ~/.ibmcloud-h200-env; export KUBECONFIG="$INSTALL_DIR/auth/kubeconfig"
+oc api-resources | grep resource.k8s.io          # deviceclasses, resourceclaims, resourceclaimtemplates, resourceslices (v1)
+oc get gpucluster gpu-cluster  -o jsonpath='{.status.state}{"\n"}'   # ready
+oc get nvidiadriver gpu-driver -o jsonpath='{.status.state}{"\n"}'   # ready
+oc get resourceslices            # gpu.nvidia.com (8) + compute-domain.nvidia.com (2); NO mig.nvidia.com yet
+oc create namespace poc4-dra --dry-run=client -o yaml | oc apply -f -
 ```
 
 ---
 
-## Phase A — Whole-GPU DRA (no irreversible change)
+## Stage 1 — Whole-GPU DRA  *(migration already done on this cluster)*
 
-### A1. Migrate `ClusterPolicy` → `NvidiaDriver` + `GPUCluster`
-
-> One-way migration. `nvidia.com/gpu` disappears once `ClusterPolicy` is gone. Reversible only via Full Cleanup.
+The `ClusterPolicy → NVIDIADriver + GPUCluster` migration is **already complete** here. If you ever need
+to redo it (e.g. after a Full Cleanup), the one-way migration is:
 
 ```bash
 CSV=$(oc get csv -n nvidia-gpu-operator --no-headers | grep gpu-operator | awk '{print $1}')
-echo "Using CSV: $CSV"
-
-# 1) Delete ClusterPolicy (required — cannot co-exist with GPUCluster)
 oc delete clusterpolicy gpu-cluster-policy
-
-# 2) NvidiaDriver CR (kernel driver via OCP DTK — no NGC credentials). Extract from CSV for correct digests.
-oc get csv -n nvidia-gpu-operator "$CSV" \
-  -o jsonpath='{.metadata.annotations.alm-examples}' \
-  | jq 'map(select(.kind == "NVIDIADriver")) | .[0]' | oc apply -f -
-
-# 3) GPUCluster CR (DRA driver + DCGM)
-oc get csv -n nvidia-gpu-operator "$CSV" \
-  -o jsonpath='{.metadata.annotations.alm-examples}' \
-  | jq 'map(select(.kind == "GPUCluster")) | .[0]' | oc apply -f -
-
-# 4) Wait for both ready (DTK driver build ~5–10 min)
-until oc get nvidiadriver gpu-driver -o jsonpath='{.status.state}' 2>/dev/null | grep -q ready; do echo "  NvidiaDriver…"; sleep 15; done
-until oc get gpucluster  gpu-cluster  -o jsonpath='{.status.state}' 2>/dev/null | grep -q ready; do echo "  GPUCluster…";  sleep 15; done
-echo "DRA stack ready ✅"
+oc get csv -n nvidia-gpu-operator "$CSV" -o jsonpath='{.metadata.annotations.alm-examples}' | jq 'map(select(.kind=="NVIDIADriver"))[0]' | oc apply -f -
+oc get csv -n nvidia-gpu-operator "$CSV" -o jsonpath='{.metadata.annotations.alm-examples}' | jq 'map(select(.kind=="GPUCluster"))[0]' | oc apply -f -
+until oc get nvidiadriver gpu-driver -o jsonpath='{.status.state}' | grep -q ready; do sleep 15; done
+until oc get gpucluster  gpu-cluster  -o jsonpath='{.status.state}' | grep -q ready; do sleep 15; done
 ```
+> If the operator errors `cannot find RESTMapping for GPUCluster`, delete the gpu-operator pod to force a REST-mapping reload.
 
-> If the operator errors `cannot find RESTMapping for GPUCluster`, delete the gpu-operator pod to force a REST-mapping reload: `oc delete pod -n nvidia-gpu-operator -l app.kubernetes.io/name=gpu-operator`.
-
-**What `GPUCluster` manages:** DRA kubelet plugin (publishes `gpu.nvidia.com` / `mig.nvidia.com`), DCGM + DCGM Exporter.
-**What it does NOT manage:** kernel driver (→ `NvidiaDriver`), container toolkit, GFD, MIG Manager, `nvidia.com/gpu`, `nvidia` RuntimeClass.
-
-### A2. Verify ResourceSlices + auto DeviceClasses
+### Verify ResourceSlices + DeviceClasses
 
 ```bash
-oc get resourceslices
-# Expect (whole-GPU mode) TWO slices on this node:
-#   00000-gpu.nvidia.com-ocp-h200-0-...             ← your 8 H100 chips (what you claim)
-#   00000-compute-domain.nvidia.com-ocp-h200-0-...  ← multi-node NVLink/IMEX fabric (ignore on 1 node)
-
-oc get deviceclass
-# Auto-created: gpu.nvidia.com, mig.nvidia.com, vfio.gpu.nvidia.com, compute-domain-*.nvidia.com
-
-# Select the GPU slice BY DRIVER — do NOT use .items[0]: the compute-domain slice sorts
-# first (00000-compute-domain… < 00000-gpu…), so .items[0] would show IMEX channels, not GPUs.
+oc get deviceclass                 # gpu.nvidia.com, mig.nvidia.com, vfio.gpu.nvidia.com, compute-domain-*
+# Select the GPU slice BY DRIVER — not .items[0]: the compute-domain slice sorts first and would show IMEX channels.
 RS=$(oc get resourceslices -o jsonpath='{.items[?(@.spec.driver=="gpu.nvidia.com")].metadata.name}')
-oc get resourceslice "$RS" -o json | jq '{
-  node: .spec.nodeName, driver: .spec.driver,
-  deviceCount: (.spec.devices|length),
-  firstDevice: .spec.devices[0] | {name, attributes, capacity}
-}'
-# Expect driver="gpu.nvidia.com"; deviceCount=8; architecture="Hopper"; productName="NVIDIA H100 80GB HBM3"; capacity.memory≈81559Mi
+oc get resourceslice "$RS" -o json | jq '{node: .spec.nodeName, driver: .spec.driver, deviceCount: (.spec.devices|length), firstDevice: .spec.devices[0] | {name, attributes, capacity}}'
+# Expect deviceCount=8; architecture="Hopper"; productName="NVIDIA H100 80GB HBM3"; capacity.memory≈81559Mi
 ```
+In raw JSON, attributes are **bare keys** with a typed wrapper (`architecture: {"string":"Hopper"}`); in **CEL** they are grouped under the `gpu.nvidia.com` domain and auto-unwrap (§3).
 
-In the raw ResourceSlice JSON the attributes appear as **bare keys** with a typed wrapper (`architecture: {"string":"Hopper"}`). But in **CEL** these NVIDIA attributes are grouped under the `gpu.nvidia.com` **domain** and auto-unwrap, so you reference them as `device.attributes["gpu.nvidia.com"].architecture` (no bare key, no `.string`). Memory is a **capacity** entry (flat, keeps `.value`), not an attribute:
-
-```json
-{
-  "name": "gpu-3",
-  "attributes": {
-    "architecture": {"string": "Hopper"},
-    "productName":  {"string": "NVIDIA H100 80GB HBM3"},
-    "cudaComputeCapability": {"version": "9.0.0"},
-    "type": {"string": "gpu"},
-    "uuid": {"string": "GPU-…"}
-  },
-  "capacity": { "memory": {"value": "81559Mi"} }
-}
-```
-
-### A3. Custom DeviceClasses (GPUaaS tiers)
+### Custom DeviceClasses (GPUaaS tiers)
 
 ```bash
-# I1 Serve — whole H100 (Hopper)
+# I1 Serve — whole H100 (Hopper). NOTE domain-keyed, no .string (§3).
 cat <<'EOF' | oc apply -f -
 apiVersion: resource.k8s.io/v1
 kind: DeviceClass
@@ -198,7 +192,7 @@ spec:
           device.attributes["gpu.nvidia.com"].architecture == "Hopper"
 EOF
 
-# Any GPU with >= 40GB
+# Any GPU with >= 40GB (capacity is flat, keeps .value)
 cat <<'EOF' | oc apply -f -
 apiVersion: resource.k8s.io/v1
 kind: DeviceClass
@@ -212,9 +206,7 @@ spec:
 EOF
 ```
 
-> Always verify attribute keys against `oc get resourceslice <name> -o json | jq '.spec.devices[0]'` before writing CEL — keys/types are driver-version dependent.
-
-### A4. ResourceClaim + pod (whole H100)
+### ResourceClaim + pod (whole H100)
 
 ```bash
 cat <<'EOF' | oc apply -f -
@@ -234,7 +226,8 @@ spec:
   containers:
     - name: cuda
       image: nvcr.io/nvidia/cuda:12.6.3-base-ubi9
-      command: ["sh","-c","nvidia-smi -L && echo 'DRA allocation SUCCESS'"]
+      # hold the GPU so the allocation is observable (see release note)
+      command: ["sh","-c","nvidia-smi -L; echo 'DRA allocation SUCCESS'; sleep 300"]
       resources: {claims: [{name: gpu}]}
       volumeMounts: [{name: nvidia-libs, mountPath: /usr/local/nvidia/lib}]
       env: [{name: LD_LIBRARY_PATH, value: /usr/local/nvidia/lib}]
@@ -243,17 +236,20 @@ spec:
   restartPolicy: Never
 EOF
 
-sleep 30
+oc wait pod/dra-test -n poc4-dra --for=condition=Ready --timeout=120s
 oc logs -n poc4-dra dra-test            # GPU 0: NVIDIA H100 80GB HBM3 (UUID …) / DRA allocation SUCCESS
-oc get resourceclaim h100-claim -n poc4-dra -o jsonpath='{.status.allocation}' | jq .
+oc get resourceclaim h100-claim -n poc4-dra -o jsonpath='{.status.allocation.devices.results[0].device} reservedFor={.status.reservedFor[0].name}{"\n"}'
+# Expect: gpu-3 (or similar) reservedFor=dra-test   ← inspect WHILE Running
+oc delete pod dra-test resourceclaim h100-claim -n poc4-dra     # cleanup when done
 ```
 
+> **Release semantics — why `.status.allocation` can read empty.** DRA allocates the device when the pod is **scheduled** and releases it when the **last pod using the claim stops**. With a short-lived pod (`restartPolicy: Never` + a few-second command), the claim deallocates the moment the pod `Completed`, so `.status.allocation`/`.status.reservedFor` snap back to empty (`{}`) — the claim object persists, empty and reusable. That is why the pod above holds with `sleep 300`: query **while Running**. A `ResourceClaimTemplate` instead gives one auto-generated claim per pod, GC'd with the pod (§C5).
 > The library mount is required in DRA mode — without it `nvidia-smi` fails with "couldn't find libnvidia-ml.so" (no `nvidia` RuntimeClass to inject libs). Validated host path: `/run/nvidia/driver/usr/lib`.
 
 ### A5. `firstAvailable` — graceful degradation (O1 flex)
 
 ```bash
-# Flat structure: each item needs name + deviceClassName + count (no 'exactly' nesting)
+# Flat entries: name + deviceClassName + count (no 'exactly' nesting)
 cat <<'EOF' | oc apply -f -
 apiVersion: resource.k8s.io/v1
 kind: ResourceClaim
@@ -267,65 +263,201 @@ spec:
           - {name: fallback-any, deviceClassName: gpu-large-memory, count: 1}
 EOF
 ```
+Scheduler picks `prefer-h100` first (kubelet-plugin log `[gpu/prefer-h100] … gpu-N`) — the O1 "want H100, accept a fallback" contract, no tenant hardware awareness. On this homogeneous 8×H100 node both options resolve to H100s, so this proves the **priority mechanism**; a true cross-SKU downgrade needs heterogeneous hardware or H100 exhaustion.
 
-Scheduler picks `prefer-h100` first (confirmed in kubelet-plugin logs: `[gpu/prefer-h100] ocp-h200-0 gpu-N`). Maps to the O1 "want H100, accept fallback" tenant contract — no hardware awareness needed by the tenant.
+**Stage 1 proves:** I1 Serve (whole-GPU attribute scheduling), O1 flex, structured inventory. All on the **default FeatureSet** — nothing irreversible.
 
-**Phase A proves:** I1 Serve (whole-GPU attribute scheduling), O1 flex (prioritized fallback), structured inventory (ResourceSlices). All on the **default FeatureSet** — nothing irreversible.
+---
+
+## Stage 2 — gate-independent multi-tenant work (runnable NOW, no irreversible change)
+
+Everything here runs on the current cluster. Create the test namespace (privileged, for hostPath pods):
+
+```bash
+oc create namespace poc-dra-phase2 2>/dev/null || true
+oc label namespace poc-dra-phase2 pod-security.kubernetes.io/enforce=privileged \
+  pod-security.kubernetes.io/warn=privileged pod-security.kubernetes.io/audit=privileged --overwrite
+```
+
+### A. GPU sharing
+
+The dividing line: **time-slicing and MPS share a device only across containers of the *same* `ResourceClaim`**; the only way *independent* claims/pods share one GPU is consumable capacity (blocked — §A3).
+
+#### A1. Time-slicing — two containers, one GPU ✅ (GA mechanism; `TimeSlicingSettings` driver gate on v26.7.3)
+
+A single whole-GPU claim carries a `GpuConfig`; two containers reference the same request and are multiplexed by the time-sliced CUDA context.
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata: { name: ts-shared-gpu, namespace: poc-dra-phase2 }
+spec:
+  devices:
+    requests:
+      - name: gpu
+        exactly: { deviceClassName: gpu.nvidia.com, count: 1 }
+    config:
+      - requests: ["gpu"]
+        opaque:
+          driver: gpu.nvidia.com
+          parameters:
+            apiVersion: resource.nvidia.com/v1beta1
+            kind: GpuConfig
+            sharing:
+              strategy: TimeSlicing
+              timeSlicingConfig: { interval: Medium }   # Default | Short | Medium | Long
+---
+# Pod: two containers, each resources.claims:[{name: gpu, request: gpu}]  (same request → same device)
+```
+
+> **On v26.7.3 you must enable the `TimeSlicingSettings` driver gate** — any `strategy: TimeSlicing` (default interval included) fails preparation without it (`"TimeSlicingSettings" feature gate is not enabled`). It coexists with everything (not in DynamicMIG's exclusivity set) and needs **no** K8s FeatureSet change:
+> ```bash
+> oc patch gpucluster gpu-cluster --type=merge -p '{"spec":{"draDriver":{"featureGates":{"TimeSlicingSettings":true}}}}'
+> ```
+
+**Isolation note:** time-slicing is *temporal* sharing of the full GPU — **no memory or fault isolation**. A density lever for cooperative/same-tenant work, not a multi-tenant boundary (that is MIG). It is a **no-op on MIG devices**.
+
+#### A2. MPS — two containers, one GPU, partitioned threads & memory ✅ (`MPSSupport` driver gate; ⊥ DynamicMIG)
+
+MPS gives *spatial* sharing: concurrent CUDA contexts with a thread-% cap and pinned-memory limit per client. `MPSSupport` is a driver gate (no K8s gate needed) but is **⊥ DynamicMIG** — which is fine now because DynamicMIG is off on this cluster:
+
+```bash
+oc patch gpucluster gpu-cluster --type=merge -p '{"spec":{"draDriver":{"featureGates":{"MPSSupport":true}}}}'
+# ResourceSlices stay at 1 slice / 8 whole-GPU devices (MPS is a whole-GPU mode)
+```
+```yaml
+config:
+  - requests: ["gpu"]
+    opaque:
+      driver: gpu.nvidia.com
+      parameters:
+        apiVersion: resource.nvidia.com/v1beta1
+        kind: GpuConfig
+        sharing:
+          strategy: MPS
+          mpsConfig:
+            defaultActiveThreadPercentage: 50      # each client ≤ 50% of SMs
+            defaultPinnedDeviceMemoryLimit: 10Gi   # each client ≤ 10Gi pinned
+```
+The driver spins up a **per-claim MPS control daemon** (`mps-control-daemon-…` in `nvidia-gpu-operator`). `MPSSupport` is settable through the operator-managed GPUCluster — no hand-rolled Helm. The DynamicMIG exclusivity is enforced at the driver, so a node is *either* an MPS node *or* a DynamicMIG node — a scheduling-pool decision. **Turn `MPSSupport` back off before Stage 3** (it blocks DynamicMIG).
+
+#### A3. Consumable capacity — independent pods sharing one GPU ⛔ blocked on 4.22
+
+The only mechanism by which **separate** pods/claims share one physical GPU (driver publishes `allowMultipleAllocations: true`; each claim requests a slice of capacity). Requires the NVIDIA `ConsumableShares` driver gate, which needs the Kubernetes `DRAConsumableCapacity` gate — **alpha, not in `TechPreviewNoUpgrade`, never reachable here** (§2). It is accounting-only (no isolation beyond MIG). **Roadmap:** `DRAConsumableCapacity` → Beta in **K8s 1.36**.
+
+### B. Multi-tenant quota & isolation
+
+#### B1. ResourceQuota — cap a tenant's GPU consumption ✅ (GA)
+
+```yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata: { name: tenant-gpu-quota, namespace: poc-dra-phase2 }
+spec:
+  hard:
+    gpu.nvidia.com.deviceclass.resource.k8s.io/devices: "2"   # ≤ 2 whole GPUs
+    count/resourceclaims.resource.k8s.io: "3"                 # ≤ 3 claim objects
+```
+A `count: 2` claim is admitted; `count: 3` is **rejected at admission**. The dotted key works verbatim despite the dots in the DeviceClass name; the device count is charged **at claim creation** (before any pod binds), so a tenant can't over-request even speculatively.
+
+#### B2. Admin access — privileged inspection, namespace-gated ✅ (Beta, on)
+
+`adminAccess: true` grants access to **in-use** devices (health/inspection) without blocking the tenant workload, gated on a namespace **label** so tenants can't self-grant:
+
+```yaml
+# namespace must carry: resource.kubernetes.io/admin-access: "true"
+spec:
+  devices:
+    requests:
+      - name: gpu
+        exactly: { deviceClassName: gpu.nvidia.com, allocationMode: All, adminAccess: true }
+```
+Accepted in a labeled namespace, rejected in an unlabeled one. RBAC follows: admins own cluster-scoped `DeviceClass`/`ResourceSlice`; tenants are confined to namespaced claims; only an admin-labeled namespace mints privileged claims.
+
+#### B3. No preemption — the fairness fact that shapes multi-tenancy ✅
+
+DRA devices are **not preemptible**. A `dra-low` (prio 100) pod grabbing all 8 GPUs via `allocationMode: All` is **not** evicted when a `dra-high` (prio 100000) pod requests 1 GPU — the latter stays `Pending` (`Preemption is not helpful for scheduling`). **GPUaaS implication:** priority alone does not guarantee a high-tier tenant can seize a GPU; guarantees need an admission/quota layer (§B1, or Kueue §D) plus, for hard guarantees, **reserved capacity** (dedicated nodes / pre-provisioned MIG for I3).
+
+#### B4. Device taints / tolerations — drain one GPU or slice ⛔ blocked on 4.22
+
+Cordon/evict workloads off a *single* unhealthy device (the DRA analogue of node taints, via `DeviceTaintRule`). `DRADeviceTaints` is **alpha, not in `TechPreviewNoUpgrade`, unreachable here** (§2). **Roadmap:** Beta in **K8s 1.36**, GA in **1.37**. Until then, device maintenance means draining the whole node (DRA driver last).
+
+### C. Multi-GPU allocation & constraints
+
+#### C1. `count: 2` — two whole GPUs in one claim ✅ (GA)
+
+`requests: [{ name: gpus, exactly: { deviceClassName: gpu.nvidia.com, count: 2 }}]` → the pod sees two distinct chips. `allocationMode: All` grabs all 8.
+
+#### C4. Topology constraints on real node attributes — `numaNode` & `pcieRoot` ✅ (GA)
+
+On `ocp-h200-0` the 8 chips split **4 per NUMA node** (gpu-0..3 → numaNode=1, gpu-4..7 → numaNode=0), **every chip on its own PCIe root**.
+
+- **C4a** `matchAttribute: resource.kubernetes.io/numaNode` (count:2) → both GPUs on one NUMA node (NUMA-local multi-GPU). ✅
+- **C4b** CEL selector pinning NUMA 0 (count:2) → both from numaNode=0. ✅ (CEL form per §3: `has(device.attributes['resource.kubernetes.io'].numaNode) && … == 0`.)
+- **C4c** `matchAttribute: resource.kubernetes.io/pcieRoot` (count:2) → **unschedulable** (no two chips share a root) — a clean negative result.
+
+> **C3 note — NVLink/clique is N/A on a single node.** There is no `nvlink`/`clique`/`board` attribute; "same NVLink domain" is a multi-node fabric (GB200, ComputeDomain driver) or NVSwitch/Fabric-Manager (`partitionN`, alpha) property. On this node the topology levers are `parentUUID` (MIG co-location, §C2 — Stage 3) and PCI/NUMA attributes.
+
+#### C5. ResourceClaimTemplate at Deployment scale — per-pod claim + GC ✅ (GA)
+
+A `Deployment, replicas: 3` with each pod requesting one GPU via `resourceClaimTemplateName` auto-generates **3 distinct claims**, each owner-referenced to its pod, each allocated a distinct chip. `oc scale deploy … --replicas=0` → all three claims **garbage-collected**. The production shape for Deployments/Jobs. (Mind the **SCC gotcha** in §3 — controller pods can't use the `hostPath` lib mount.)
+
+> **C2 (co-locate MIG slices) and `distinctAttribute` need MIG / the gate** — C2 is in **Stage 3**; `distinctAttribute` (spread) is **blocked** (§3, gated by `DRAConsumableCapacity`).
+
+### D. Kueue / extended-resource bridge
+
+#### D2. What works today — ResourceQuota (GA) ✅
+
+The per-DeviceClass `ResourceQuota` (§B1) is the GA substitute for the *quota* half of the Kueue gap — per-tenant GPU caps at admission without Kueue and without any alpha gate. It does **not** provide Kueue's queueing/borrowing/fair-sharing — only hard caps.
+
+#### D1. `DRAExtendedResource` — the clean bridge ⛔ blocked on 4.22
+
+A DeviceClass advertising a classic `extendedResourceName: nvidia.com/gpu` would let legacy pods keep `resources.limits` while DRA satisfies them underneath (the migration lever, and how existing Kueue/autoscaler accounting keeps working). `DRAExtendedResource` is **alpha, not in `TechPreviewNoUpgrade`, unreachable here**. **Roadmap:** Beta in **K8s 1.36** — the piece to validate first on a future 4.23+/`CustomNoUpgrade` cluster.
+
+#### D3. True DRA-in-Kueue — still upstream-pending
+
+Native Kueue management of `ResourceClaim` workloads (queueing, cohorts, borrowing) has no downstream ETA. Until it ships: **(a)** device-plugin + Kueue for full quota/queueing, or **(b)** DRA for attribute-based allocation + `ResourceQuota` caps. RHOAI 3.5 is camp (a) — its `HardwareProfile` maps to `nvidia.com/gpu` device-plugin resources, **not** DRA claims, so a DRA-native serving path runs through hand-authored DRA manifests today, not RHOAI.
+
+**Stage 2 cleanup:** `oc delete namespace poc-dra-phase2` and turn off any driver gates you flipped (`MPSSupport`, and `TimeSlicingSettings` if you want a clean slate) before Stage 3.
 
 ---
 
 ## ⚠️ GATE — `TechPreviewNoUpgrade` (IRREVERSIBLE)
 
-> **Everything below (MIG + DynamicMIG) requires the `DRAPartitionableDevices` feature gate, which on
-> OCP 4.22 comes only via `TechPreviewNoUpgrade`.** Once set it **cannot be reverted** and it **blocks
-> all minor/major version upgrades** (it is what pinned prior clusters at 4.22). `CustomNoUpgrade` is
-> equally irreversible and cannot be switched to afterward. **Only cross this gate if you need MIG
-> slicing on this cluster.** Phase A does not require it.
+> **Stage 3 (MIG on DRA) requires the `DRAPartitionableDevices` feature gate, which on OCP 4.22 comes
+> only via `TechPreviewNoUpgrade`.** Once set it **cannot be reverted** and it **blocks all
+> minor/major upgrades** (it is what pins the cluster at 4.22 — changing OCP version then means a
+> rebuild). `CustomNoUpgrade` is equally irreversible and cannot be switched to afterward. **Cross this
+> gate only when you want MIG slicing.** Everything in Stages 1–2 is better done first, while the
+> cluster is still upgradeable — nothing there is lost by setting the gate later.
 
 | OCP | K8s | `DRAPartitionableDevices` | Enable via |
 |---|---|---|---|
-| 4.22 | 1.35 | In TechPreviewNoUpgrade | `oc patch featuregate cluster --type=merge -p '{"spec":{"featureSet":"TechPreviewNoUpgrade"}}'` |
+| 4.22 | 1.35 | In `TechPreviewNoUpgrade` | `oc patch featuregate cluster --type=merge -p '{"spec":{"featureSet":"TechPreviewNoUpgrade"}}'` |
 | 5.0+ | 1.36+ | Default-on | no gate needed (but RHOAI not yet served on 5.0) |
 
 ---
 
-## Phase B — MIG + DynamicMIG DRA (after the gate)
+## Stage 3 — MIG + DynamicMIG DRA (after the gate)
 
-### B1. Enable the feature gate
+### Enable the gate, then DynamicMIG
 
 ```bash
 oc patch featuregate cluster --type=merge -p '{"spec":{"featureSet":"TechPreviewNoUpgrade"}}'
-# Triggers kube-apiserver + kube-scheduler rolling restart (~5–10 min).
+# kube-apiserver + scheduler roll (~5–10 min)
 until oc get clusteroperator kube-apiserver -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}' | grep -q True;  do sleep 5;  done
 until oc get clusteroperator kube-apiserver -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}' | grep -q False; do sleep 15; done
-echo "kube-apiserver rollout complete"
 
-# DRA driver should stop dropping partitionable-device fields
+# DynamicMIG ⊥ MPSSupport — ensure MPS is off first
+oc patch gpucluster gpu-cluster --type=merge -p '{"spec":{"draDriver":{"featureGates":{"DynamicMIG":true,"MPSSupport":false},"gpus":{}}}}'
 oc logs -n nvidia-gpu-operator -l app=nvidia-dra-driver-kubelet-plugin --tail=10 | grep -i "dropped\|DRAPartition" || echo "no 'fields dropped' — good"
+oc get resourceslices -o json | jq -r '.items[] | select(.spec.driver=="mig.nvidia.com") | "\(.spec.nodeName): \(.spec.devices|length) devices"'
+# Expect ~26 devices per chip (whole GPU + every MIG placement + consumesCounters) — see §8
 ```
 
-### B2. Enable DynamicMIG in GPUCluster
+### MIG DeviceClass + on-demand `1g.10gb` (I0 Sandbox)
 
 ```bash
-oc patch gpucluster gpu-cluster --type=merge -p \
-  '{"spec":{"draDriver":{"featureGates":{"DynamicMIG":true},"gpus":{}}}}'
-# DRA driver pod restarts (~30s), then publishes mig.nvidia.com ResourceSlices
-
-oc get resourceslices -o json | jq -r '.items[] | select(.spec.driver=="mig.nvidia.com") |
-  "\(.spec.nodeName): \(.spec.devices|length) devices"'
-# Expect ~26 devices per chip (whole GPU + every MIG placement + consumesCounters)
-```
-
-### B3. MIG DeviceClass + on-demand `1g.10gb` (I0 Sandbox)
-
-```bash
-# Label ns privileged (DRA + hostPath need it)
-oc label namespace poc4-dra \
-  pod-security.kubernetes.io/enforce=privileged \
-  pod-security.kubernetes.io/warn=privileged \
-  pod-security.kubernetes.io/audit=privileged --overwrite
-
-# DeviceClass: domain-keyed CEL + has() guard (whole-GPU devices have no .profile)
 cat <<'EOF' | oc apply -f -
 apiVersion: resource.k8s.io/v1
 kind: DeviceClass
@@ -338,104 +470,126 @@ spec:
           has(device.attributes['gpu.nvidia.com'].profile) &&
           device.attributes['gpu.nvidia.com'].profile == '1g.10gb'
 EOF
-
-cat <<'EOF' | oc apply -f -
-apiVersion: resource.k8s.io/v1
-kind: ResourceClaim
-metadata: {name: mig-pod-1g, namespace: poc4-dra}
-spec:
-  devices:
-    requests:
-      - name: mig-slice
-        exactly: {deviceClassName: nvidia-mig-1g10gb, count: 1}
----
-apiVersion: v1
-kind: Pod
-metadata: {name: mig-pod-1g, namespace: poc4-dra}
-spec:
-  containers:
-    - name: cuda
-      image: nvcr.io/nvidia/cuda:12.6.3-base-ubi9
-      command: ["sh","-c","nvidia-smi && echo 'POD-1G SUCCESS'"]
-      resources: {claims: [{name: mig-slice}]}
-      volumeMounts: [{name: nvidia-libs, mountPath: /usr/local/nvidia/lib}]
-      env: [{name: LD_LIBRARY_PATH, value: /usr/local/nvidia/lib}]
-  resourceClaims: [{name: mig-slice, resourceClaimName: mig-pod-1g}]
-  volumes: [{name: nvidia-libs, hostPath: {path: /run/nvidia/driver/usr/lib}}]
-  restartPolicy: Never
-EOF
-
-oc logs -n poc4-dra mig-pod-1g   # MIG mode, ~9.5 GB, POD-1G SUCCESS; driver carved e.g. gpu-N-mig-1g10gb-19-0
+# Claim + pod as in Stage 1 (deviceClassName: nvidia-mig-1g10gb) → nvidia-smi shows MIG mode, ~9.5 GB;
+# driver carves e.g. gpu-N-mig-1g10gb-19-0 on demand. No node-label change, no drain.
 ```
 
-### B4. Two-pod simultaneous isolation (`1g.10gb` + `2g.20gb`)
+### C2. Co-locate two MIG slices on the same chip — `matchAttribute: parentUUID` ✅ (GA, needs MIG)
 
-```bash
-cat <<'EOF' | oc apply -f -
-apiVersion: resource.k8s.io/v1
-kind: ResourceClaim
-metadata: {name: mig-pod-2g, namespace: poc4-dra}
+One claim, two MIG requests of different profiles, constrained to share a physical GPU:
+
+```yaml
 spec:
   devices:
     requests:
-      - name: mig-slice
+      - name: small
         exactly:
           deviceClassName: mig.nvidia.com
-          selectors:
-            - cel:
-                expression: "has(device.attributes['gpu.nvidia.com'].profile) && device.attributes['gpu.nvidia.com'].profile == '2g.20gb'"
-          count: 1
----
-apiVersion: v1
-kind: Pod
-metadata: {name: mig-pod-2g, namespace: poc4-dra}
-spec:
-  containers:
-    - name: cuda
-      image: nvcr.io/nvidia/cuda:12.6.3-base-ubi9
-      command: ["sh","-c","nvidia-smi && echo 'POD-2G SUCCESS'"]
-      resources: {claims: [{name: mig-slice}]}
-      volumeMounts: [{name: nvidia-libs, mountPath: /usr/local/nvidia/lib}]
-      env: [{name: LD_LIBRARY_PATH, value: /usr/local/nvidia/lib}]
-  resourceClaims: [{name: mig-slice, resourceClaimName: mig-pod-2g}]
-  volumes: [{name: nvidia-libs, hostPath: {path: /run/nvidia/driver/usr/lib}}]
-  restartPolicy: Never
-EOF
-
-oc get pods -n poc4-dra -w
-# Expect both Completed; different GI IDs / memory (~9.5 GB vs ~19.5 GB); NO node-label change, NO drain
+          selectors: [{ cel: { expression: "has(device.attributes['gpu.nvidia.com'].profile) && device.attributes['gpu.nvidia.com'].profile == '1g.10gb'" }}]
+      - name: big
+        exactly:
+          deviceClassName: mig.nvidia.com
+          selectors: [{ cel: { expression: "has(device.attributes['gpu.nvidia.com'].profile) && device.attributes['gpu.nvidia.com'].profile == '2g.20gb'" }}]
+    constraints:
+      - requests: ["small","big"]
+        matchAttribute: "gpu.nvidia.com/parentUUID"
 ```
+`nvidia-smi -L` shows **one** parent GPU hosting both slices. **Pod-form gotcha:** reference the claim **once** in `pod.spec.resourceClaims`; the *container* names each request under `resources.claims: [{name:<claim>, request: small}, {name:<claim>, request: big}]` (referencing the claim twice → `reservedFor[1]: Duplicate value`). `distinctAttribute` (the spread inverse) is **blocked** here (§3).
 
-### B5. Teardown check
+### B5. Carve/destroy next to a running tenant does not disturb it — DynamicMIG continuity ✅
 
-```bash
-DRIVER_POD=$(oc get pods -n nvidia-gpu-operator -l app=nvidia-driver-daemonset -o jsonpath='{.items[0].metadata.name}')
-oc exec -n nvidia-gpu-operator "$DRIVER_POD" -c nvidia-driver-ctr -- nvidia-smi mig -lgi
-# Expect: empty after the claims are released — DRA driver destroyed the partitions on release
-```
+The operational claim that matters most for multi-tenancy: carving or destroying one tenant's slice does **not** disturb a *different* tenant mid-workload. Method: Tenant **A** = long-running `1g.10gb` pod emitting a 1/sec heartbeat; while A runs, Tenant **B** (`3g.40gb`) is created-then-deleted, once on a different chip and once **pinned to A's chip** via a `parentUUID` CEL selector. A disturbance would show as a heartbeat gap > ~1 s, a restart, or a changed MIG UUID.
 
-**Phase B proves:** I0 Sandbox (hardware-isolated `1g.10gb`), density, and on-demand carve/destroy with no
-node relabel or drain. For the **"other tenants untouched while re-slicing"** continuity measurement, see
-[`phase2.md`](./phase2.md) §B5.
+**Validated (prior cluster, 2026-12-03):** A untouched in both variants — max heartbeat gap **~1.00 s**, 0 restarts, unchanged MIG UUID, **no `mig.config` relabel, no drain**. The same-chip carve (`1g`+`3g` = 4/7 compute, 50/80 GB — fits §8's counter model) cost the *new* tenant ~**77 s** provisioning latency, borne entirely by B; A never flinched.
 
-> **What "destroy on release" means:** the MIG instance is destroyed when the **last pod using the claim stops**
-> (the claim's `reservedFor` empties → the claim deallocates → the driver tears down the partition). A
-> `ResourceClaimTemplate` claim is garbage-collected with its pod; a standalone `ResourceClaim` persists but
-> empty and reusable.
+> **What "destroy on release" means:** the MIG instance is torn down when the **pod completes**, not when the claim object is deleted (pod ends → `reservedFor` empties → claim deallocates → driver destroys the slice). A standalone claim's object persists empty/reusable; a `ResourceClaimTemplate` claim is GC'd with the pod.
+
+**GPUaaS implication:** this closes the "re-slicing is disruptive" limitation from [`../mig/poc.md`](../mig/poc.md) Finding 3 — the entitlement controller can add/remove a tenant's slice, even on silicon another tenant is using, without evicting or stalling the incumbent. Isolation stays MIG's (hardware) guarantee; DRA supplies the non-disruptive lifecycle.
+
+### §8. Partitionable-device counter model — how overlap is prevented ✅
+
+With `DRAPartitionableDevices` + `DynamicMIG`, the `gpu.nvidia.com` pool publishes **9 ResourceSlices**: 1 "header" slice with **0 devices** whose `spec.sharedCounters` defines **8 counter sets** (`gpu-0-counter-set` … `gpu-7-counter-set`, one per chip), plus **8 device slices of 26 logical devices each** (208 total). Each per-chip set holds (verified live): `memory 81152Mi · multiprocessors 132 · copy-engines 8 · decoders 7 · jpeg-engines 7 · ofa-engines 1 · memory-slice-0..7`. Every logical device declares what it draws via `consumesCounters`. The **whole-GPU device `gpu-N` consumes the entire set**, so allocating it exhausts the chip and **no MIG slice can coexist on it**, and vice-versa — pure counter arithmetic in the scheduler; the driver carves hardware only once a claim is prepared.
+
+**The 26 logical devices per chip** (= 1 whole-GPU + 25 MIG placements):
+
+| | whole GPU | 1g.10gb | 1g.10gb+me | 1g.20gb | 2g.20gb | 3g.40gb | 4g.40gb | 7g.80gb | total |
+|---|---|---|---|---|---|---|---|---|---|
+| count | 1 | 7 | 7 | 4 | 3 | 2 | 1 | 1 | **26** |
+
+(`+me` = the media-engine variant of the 1g slice.) These are *all possible* placements advertised at once; counters make overlapping ones mutually exclusive.
+
+**Stage 3 proves:** I0 Sandbox (hardware-isolated `1g.10gb`), density, on-demand carve/destroy with no relabel/drain, and the counter model behind whole-GPU ⊥ MIG exclusion.
 
 ---
 
-## Full Cleanup — restore ClusterPolicy
+## Blocked / future (alpha — unreachable even after the gate)
 
-> Reverses the GPU stack. **Note:** `TechPreviewNoUpgrade`, once set in Phase B, **cannot** be undone —
-> cleanup restores the device plugin but the cluster stays on the tech-preview FeatureSet.
+`TechPreviewNoUpgrade` bundles only `DRAPartitionableDevices`; these stay off and can't be enabled on 4.22:
+
+| Capability | Gate | Status | Roadmap |
+|---|---|---|---|
+| Independent-pod GPU sharing | `DRAConsumableCapacity` (`ConsumableShares`) | ⛔ §A3 | Beta K8s 1.36 |
+| Device taints / drain one GPU | `DRADeviceTaints` | ⛔ §B4 | Beta 1.36, GA 1.37 |
+| Device spread (anti-affinity) | `distinctAttribute` (gated by `DRAConsumableCapacity`) | ⛔ §C2 | Beta 1.36 |
+| Classic ↔ DRA resource bridge (Kueue) | `DRAExtendedResource` | ⛔ §D1 | Beta 1.36 |
+
+**Graduation path:** these all reach **Beta in K8s 1.36** (taints/device-status GA in **1.37**). So a locked `TechPreviewNoUpgrade` 4.22 cluster is a *validation* cluster; the production grade of these multi-tenant controls arrives with **OCP 4.23+ (K8s 1.36)** where the gates move to Beta/default-on and no `TechPreviewNoUpgrade` lock is required.
+
+---
+
+## 9. Monitoring DRA allocations
+
+- **DCGM exporter** is deployed by GPUCluster (`nvidia-dcgm-exporter-dra`). Classic 1-GPU-per-pod attribution breaks under DRA (shared/MIG), so enable ResourceSlice-based pod attribution: `dcgmExporter.enablePodLabels: true` / `enablePodUID: true` — metrics then carry pod name/UID/namespace (the metering foundation).
+- **Kubelet-plugin health**: gRPC probes report plugin availability only (GPU port **51516**, ComputeDomain **51515**) — not allocation/NVML health (that is the alpha `NVMLDeviceHealthCheck`, ⊥ DynamicMIG).
+- **Inspection idioms:**
+  ```bash
+  oc get resourceslices
+  oc get resourceclaim <c> -o jsonpath='{.status.allocation.devices.results}'
+  oc describe resourceclaim -n <ns> | grep -E 'Name:|Device:|State:'
+  ```
+
+---
+
+## 10. Negative / mutual-exclusivity matrix (first-class results)
+
+| Boundary | Status | Evidence |
+|---|---|---|
+| `MPSSupport` ⊥ `DynamicMIG` | **enforced** | must flip DynamicMIG off to enable MPS (§A2); one `FEATURE_GATES` set |
+| `MPS` ⊥ time-slicing | by design | MPS needs `EXCLUSIVE_PROCESS`, time-slicing `DEFAULT` |
+| time-slicing is a **no-op on MIG** | by design | whole-GPU temporal sharing only |
+| `TimeSlicing` requires `TimeSlicingSettings` on v26.7.3 | **validated** | prepare fails without the gate even at default interval (§A1) |
+| `DynamicMIG` ⊥ `PassthroughSupport`, `NVMLDeviceHealthCheck` | by design | driver exclusivities; out of scope |
+| `distinctAttribute` unavailable | **validated** | schema-present but apiserver-pruned; gated by `DRAConsumableCapacity` (§C2) |
+| ComputeDomain / IMEX, Fabric-Manager `partitionN` | **N/A** single node | multi-node NVLink / NVSwitch only |
+
+A node is **one mode at a time**: *DynamicMIG* **or** *MPS* **or** plain whole-GPU (+time-slicing) — a **node-pool** design decision for GPUaaS, not a per-pod toggle.
+
+---
+
+## 11. GPUaaS mapping & graduation roadmap
+
+| Isolation grade | Mechanism | DRA capability | Runnable here |
+|---|---|---|---|
+| **I0 Sandbox** | MIG `1g.10gb` | `mig.nvidia.com` + CEL `profile`; DynamicMIG on-demand | ✅ after the gate (Stage 3) |
+| **I0+ density** | time-slice / MPS share | `GpuConfig` sharing (same-claim) | ✅ now (Stage 2 §A1/§A2) |
+| **I1 Serve** | whole GPU | `gpu.nvidia.com` + product/memory CEL | ✅ now (Stage 1) |
+| **I2 Multi-GPU** | 2+ chips / co-located slices | `count`/`All` + `matchAttribute: parentUUID`/`numaNode`; CEL topology | ✅ (whole-GPU now; MIG co-location after the gate; NVLink-clique N/A on 1 node) |
+| **I3 Reserved** | dedicated capacity | per-tenant node pool + `ResourceQuota`; no-preemption makes reservation necessary | ✅ quota now; node-pool is design |
+| **tenant caps** | per-namespace quota | `ResourceQuota` per DeviceClass | ✅ now |
+| **fair-share/queueing** | Kueue over DRA | `DRAExtendedResource` / DRA-in-Kueue | ⛔ alpha/pending |
+| **device drain** | taint one GPU | `DRADeviceTaints` | ⛔ alpha |
+| **fractional / spread** | sub-slice / anti-affinity | `DRAConsumableCapacity` / `distinctAttribute` | ⛔ alpha |
+
+---
+
+## 12. Full Cleanup — restore ClusterPolicy
+
+> Reverses the GPU stack to device-plugin (`nvidia.com/gpu: 8`). **Note:** `TechPreviewNoUpgrade`, once set in Stage 3, **cannot** be undone — cleanup restores the device plugin but the cluster stays on the tech-preview FeatureSet.
 
 ```bash
 oc delete pods,jobs,resourceclaims,resourceclaimtemplates --all -n poc4-dra 2>/dev/null || true
-oc delete namespace poc4-dra --ignore-not-found
+oc delete namespace poc4-dra poc-dra-phase2 --ignore-not-found
 oc delete deviceclass nvidia-h100 nvidia-mig-1g10gb gpu-large-memory --ignore-not-found
-
-# Remove DRA CRs, recreate ClusterPolicy (restores nvidia.com/gpu, toolkit, GFD, MIG Manager)
 oc delete gpucluster gpu-cluster 2>/dev/null || true
 oc delete nvidiadriver gpu-driver 2>/dev/null || true
 sleep 10
@@ -456,40 +610,39 @@ spec:
   migManager: {enabled: true, config: {name: default-mig-parted-config}}
   validator: {plugin: {env: [{name: WITH_WORKLOAD, value: "false"}]}}
 EOF
-
 until oc get clusterpolicy gpu-cluster-policy -o jsonpath='{.status.state}' 2>/dev/null | grep -q ready; do echo "  restoring…"; sleep 15; done
 oc get node ocp-h200-0 -o jsonpath='{.status.allocatable.nvidia\.com/gpu}{"\n"}'   # 8
 ```
-
-> This matches the base ClusterPolicy from [`../ibmc/openshift-h200-provisioning.md`](../ibmc/openshift-h200-provisioning.md) Part D (no driver-version pin needed on RHCOS 9).
+Matches the base ClusterPolicy in [`../ibmc/openshift-h200-provisioning.md`](../ibmc/openshift-h200-provisioning.md) Part D (no driver-version pin needed on RHCOS 9). **Stopped ≠ free** — the H100 node bills in either mode; only **deleting the instance** stops cost.
 
 ---
 
-## Implications for GPUaaS
+## Validation provenance
 
-| Isolation grade | Mechanism | DRA role |
-|---|---|---|
-| **I0 Sandbox** | MIG `1g.10gb` (~9.5 GB, hardware-isolated) | `mig.nvidia.com` DeviceClass, CEL `profile == '1g.10gb'` — **requires DynamicMIG** |
-| **I1 Serve** | Whole GPU | `gpu.nvidia.com` DeviceClass, product/memory CEL |
-| **I2 Multi-GPU** | Multi-chip / co-located slices | `count > 1` + `matchAttribute: parentUUID` / `numaNode` |
-| **I3 Reserved** | Dedicated capacity | per-tenant node pool + `ResourceQuota` (DRA devices are not preemptible) |
-| **I4 Cluster** | Separate cluster | out of DRA scope |
-
-**Operational wins over device-plugin + MIG:**
-
-1. **No global node-label changes for MIG sizing** — tenants select profiles via CEL in their ResourceClaim; different sizes coexist on one node with no drain.
-2. **DynamicMIG** eliminates the drain-reconfigure-drain cycle — the driver carves/destroys geometry on demand.
-3. **`firstAvailable`** gives tenant-transparent graceful degradation (O1 flex).
-4. **Structured inventory** — ResourceSlices give the entitlement controller real capacity data, no node-label polling.
-
-**Gap: DRA-in-Kueue** — quota accounting for DRA workloads needs Kueue integration not yet shipped downstream; until then it's ClusterPolicy+device-plugin (for Kueue quota) **or** GPUCluster+DRA, not both.
+The mechanics in Stages 2–3 were validated on **prior OCP 4.21/4.22 clusters (since deleted)** — whole-GPU
+on 4.21; DynamicMIG, the Phase-2 sharing/quota/multi-GPU matrix, the counter model, and the carve/destroy
+continuity test on a locked 4.22 cluster (GPU Operator v26.7.2/26.7.3). **Stage 1 (whole-GPU DRA) has been
+re-run live on THIS cluster** (2026-12-04): migration, ResourceSlices, corrected CEL DeviceClasses,
+whole-H100 claim + pod, and `firstAvailable`. Stages 2–3 are to be re-run here from the clean baseline;
+figures (e.g. the ~1.0 s heartbeat gap, ~77 s same-chip carve, driver `595.91.7`) are the prior-cluster
+results and should be re-confirmed.
 
 ---
 
 ## References
 
-- [DRA concepts — Kubernetes docs](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/)
-- [DRA GA in Kubernetes 1.34](https://kubernetes.io/blog/2025/09/01/kubernetes-v1-34-dra-updates/)
-- [NVIDIA DRA Driver (kubernetes-sigs)](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu) · [MIG guide](https://dra-driver-nvidia-gpu.sigs.k8s.io/docs/guides/gpu-allocation/mig/)
-- [Red Hat Developer — DRA GA in OCP 4.21](https://developers.redhat.com/articles/2026/03/25/dynamic-resource-allocation-goes-ga-red-hat-openshift-421-smarter-gpu) · [Multitenant AI inference with DRA](https://developers.redhat.com/articles/2026/08/03/multitenant-ai-inference-dynamic-resource-allocation-openshift)
-- MIG partitioning: [`../mig/poc.md`](../mig/poc.md) · DRA Phase 2 (constraints, topology, continuity): [`phase2.md`](./phase2.md) · Cluster provisioning: [`../ibmc/openshift-h200-provisioning.md`](../ibmc/openshift-h200-provisioning.md)
+- [DRA concepts](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/) ·
+  [feature gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/) ·
+  [quota for DRA](https://kubernetes.io/docs/concepts/policy/resource-quotas/) ·
+  [device taints](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/device-taints/)
+- [DRA GA — K8s 1.34 blog](https://kubernetes.io/blog/2025/09/01/kubernetes-v1-34-dra-updates/) ·
+  [consumable capacity — K8s 1.34 blog](https://kubernetes.io/blog/2025/09/18/kubernetes-v1-34-dra-consumable-capacity/)
+- NVIDIA DRA driver: [gpu-allocation](https://dra-driver-nvidia-gpu.sigs.k8s.io/docs/concepts/gpu-allocation/) ·
+  [time-slicing](https://dra-driver-nvidia-gpu.sigs.k8s.io/docs/guides/gpu-allocation/time-slicing/) ·
+  [MPS](https://dra-driver-nvidia-gpu.sigs.k8s.io/docs/guides/mps/) ·
+  [MIG](https://dra-driver-nvidia-gpu.sigs.k8s.io/docs/guides/gpu-allocation/mig/) ·
+  [feature-gates](https://dra-driver-nvidia-gpu.sigs.k8s.io/docs/reference/feature-gates/)
+- NVIDIA on OpenShift: [dra-gpu-ocp](https://docs.nvidia.com/datacenter/cloud-native/openshift/latest/dra-gpu-ocp.html)
+- Red Hat: [DRA GA in OCP 4.21](https://developers.redhat.com/articles/2026/03/25/dynamic-resource-allocation-goes-ga-red-hat-openshift-421-smarter-gpu) ·
+  [Multitenant AI inference with DRA](https://developers.redhat.com/articles/2026/08/03/multitenant-ai-inference-dynamic-resource-allocation-openshift)
+- MIG partitioning: [`../mig/poc.md`](../mig/poc.md) · Cluster provisioning: [`../ibmc/openshift-h200-provisioning.md`](../ibmc/openshift-h200-provisioning.md) · RHOAI: [`../ibmc/rhoai-3.5-deploy.md`](../ibmc/rhoai-3.5-deploy.md)
