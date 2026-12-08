@@ -17,6 +17,7 @@ Knowledgebase for the **GPU-as-a-Service (GPUaaS) prototype** on IBM Cloud VPC. 
 | `kueue/deploy.md` | Install the Red Hat build of Kueue operator v1.5.1 + wire into RHOAI (meta-operator delegation, cert-manager prereq) |
 | `kueue/poc.md` | Kueue admission / quota / queueing PoC — Track A (device-plugin), Track B (whole-GPU DRA), Track C (DynamicMIG counter-quota); all validated on H100 |
 | `product-vision/MIG-concept.md` | Concept: MIG hardware isolation — how one H100 serves many tenants |
+| `product-vision/MIG-product-vision.md` | PM product vision: GPUaaS on MIG alone — SKU tiers, personas, advantages & constraints |
 | `product-vision/mig-operational-concept.md` | Concept: MIG end-to-end operations — slicing, telemetry, billing |
 | `product-vision/DRA-concept.md` | Concept: DRA selection — per-workload GPU/MIG allocation on demand, riding on MIG |
 | `product-vision/Kueue-concept.md` | Concept: Kueue entitlement — per-tenant budgets, queueing, borrowing, weighted fair-share |

@@ -31,6 +31,7 @@ kueue/
 
 product-vision/                   # Plain-language concept docs (the "why" behind the three layers)
   MIG-concept.md                  # Concept: MIG hardware isolation — how one H100 serves many tenants
+  MIG-product-vision.md           # PM product vision: GPUaaS on MIG alone (SKU tiers, 3 personas, advantages/constraints)
   mig-operational-concept.md      # Concept: MIG end-to-end operations (slice → telemetry → billing)
   DRA-concept.md                  # Concept: DRA per-workload selection, rides on MIG
   Kueue-concept.md                # Concept: Kueue entitlement (per-tenant budgets / queue / borrow / fair-share)
@@ -55,6 +56,21 @@ product-vision/                   # Plain-language concept docs (the "why" behin
 - **Login**: `source ~/.ibmcloud-h200-env && ibmcloud_login` in every new terminal
 - **GPU profile**: `gx3d-160x1792x8h100` (H100; H200 available in ca-tor-3 but H100 chosen)
 - **Base domain**: `ibmc.kni.syseng.devcluster.openshift.com` (CIS instance `ocp-cis`)
+
+## Documentation style (all docs)
+
+Applies to every doc in this repo, new or edited:
+
+- **Owner's voice, owner's accountability.** Docs are written on the repo owner's behalf and must read as
+  the owner's own writing. Claude drafts and maintains them, but final accountability for the content is
+  the owner's — never frame a doc as an assistant's or agent's deliverable.
+- **No meta framing of the author or tool.** Don't open with lines like "A product-manager's view of…",
+  "As an AI…", or "Here's a doc that…". Start with the substance. Thinking like a PM/engineer is fine;
+  saying so in the doc is not.
+- **No decorative status emojis.** Don't use ✅ / ❌ / 🟢 ticks in tables or prose. State status in plain
+  words (GA, Tech Preview, Not GA, Yes / No).
+- **Plain, factual tone.** Avoid chatty or assistant-ish phrasing ("Good news", "the headline", "honest
+  limits", "let me", "I'll"). State facts directly.
 
 ## Gotchas (provisioning)
 
