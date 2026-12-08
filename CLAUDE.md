@@ -34,6 +34,7 @@ product-vision/                   # Plain-language concept docs (the "why" behin
   MIG-product-vision.md           # PM product vision: GPUaaS on MIG alone (SKU tiers, 3 personas, advantages/constraints)
   mig-operational-concept.md      # Concept: MIG end-to-end operations (slice → telemetry → billing)
   DRA-concept.md                  # Concept: DRA per-workload selection, rides on MIG
+  DRA-product-vision.md           # PM product vision: GPUaaS on DRA (demand-shaped; GA-today vs when DynamicMIG is GA)
   Kueue-concept.md                # Concept: Kueue entitlement (per-tenant budgets / queue / borrow / fair-share)
 ```
 

@@ -20,6 +20,7 @@ Knowledgebase for the **GPU-as-a-Service (GPUaaS) prototype** on IBM Cloud VPC. 
 | `product-vision/MIG-product-vision.md` | PM product vision: GPUaaS on MIG alone — SKU tiers, personas, advantages & constraints |
 | `product-vision/mig-operational-concept.md` | Concept: MIG end-to-end operations — slicing, telemetry, billing |
 | `product-vision/DRA-concept.md` | Concept: DRA selection — per-workload GPU/MIG allocation on demand, riding on MIG |
+| `product-vision/DRA-product-vision.md` | PM product vision: GPUaaS on DRA — demand-shaped allocation, GA-today vs when DynamicMIG reaches GA |
 | `product-vision/Kueue-concept.md` | Concept: Kueue entitlement — per-tenant budgets, queueing, borrowing, weighted fair-share |
 
 ---
