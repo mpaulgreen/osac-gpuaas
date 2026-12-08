@@ -1,5 +1,7 @@
 # osac-gpuaas
 
+> **DRAFT — work in progress.** This knowledgebase is actively evolving; contents may be incomplete or change.
+
 Knowledgebase for the **GPU-as-a-Service (GPUaaS) prototype** on IBM Cloud VPC. Documents the provisioning, GPU partitioning, and AI platform stack needed to validate the hardware isolation model for multi-tenant LLM serving on OpenShift.
 
 ---
