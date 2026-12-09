@@ -25,6 +25,7 @@ Knowledgebase for the **GPU-as-a-Service (GPUaaS) prototype** on IBM Cloud VPC. 
 | `product-vision/DRA-product-vision.md` | PM product vision: GPUaaS on DRA — demand-shaped allocation, GA-today vs when DynamicMIG reaches GA |
 | `product-vision/Kueue-concept.md` | Concept: Kueue entitlement — per-tenant budgets, queueing, borrowing, weighted fair-share |
 | `product-vision/Kueue-product-vision.md` | PM product vision: GPUaaS on Kueue (entitlement) — per-tenant budgets / queue / borrow / fair-share over MIG and DRA, GA vs Tech Preview |
+| `archs/gpuaas-logical-architecture.md` | Logical architecture: GPU-as-a-Service as a new OSAC tier — control plane (fulfillment/operator/AAP) + MIG/DRA/Kueue data plane, resource model, metering, isolation grades |
 
 ---
 
