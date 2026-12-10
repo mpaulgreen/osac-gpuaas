@@ -37,9 +37,6 @@ product-vision/                   # Plain-language concept docs (the "why" behin
   DRA-product-vision.md           # PM product vision: GPUaaS on DRA (demand-shaped; GA-today vs when DynamicMIG is GA)
   Kueue-concept.md                # Concept: Kueue entitlement (per-tenant budgets / queue / borrow / fair-share)
   Kueue-product-vision.md         # PM product vision: GPUaaS on Kueue (entitlement over MIG + DRA; GA vs Tech Preview) — v3
-
-archs/                            # Logical architectures (how the GPUaaS work maps onto a platform)
-  gpuaas-logical-architecture.md  # GPUaaS as a new OSAC tier: OSAC control plane (fulfillment/operator/AAP) + MIG/DRA/Kueue data plane, resource model, metering, I0–I4 isolation grades
 ```
 
 ## Current cluster state (as of 2026-12-07)
