@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MIG in OSAC — Service mapping</title>
+<style>
+  :root{
+    --bg:#ffffff; --fg:#1b1b1f; --muted:#5b5b66; --line:#d9d9e0; --card:#f7f7fb; --head:#f0f0f6;
+    --high-bg:#e1f5ee; --high-st:#0f6e56; --high-fg:#04342c;
+    --ind-bg:#fff4e0; --ind-st:#9a6b12; --ind-fg:#4a3407;
+    --none-bg:#f1efe8; --none-st:#5f5e5a; --none-fg:#2c2c2a;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#15151a; --fg:#ececf1; --muted:#a2a2b0; --line:#34343f; --card:#1e1e26; --head:#23232c;
+      --high-bg:#0d3328; --high-st:#4fc39b; --high-fg:#d7f5ea;
+      --ind-bg:#3a2e10; --ind-st:#e0b85e; --ind-fg:#fff1d4;
+      --none-bg:#2a2a30; --none-st:#9a9aa4; --none-fg:#e4e4ea; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    padding:28px 16px 48px}
+  .wrap{max-width:1180px;margin:0 auto}
+  h1{font-size:26px;margin:0 0 4px}
+  .sub{color:var(--muted);margin:0 0 22px}
+  .tbl{width:100%;border-collapse:collapse;border:1px solid var(--line);border-radius:12px;overflow:hidden;font-size:13.5px}
+  .tbl th,.tbl td{border:1px solid var(--line);padding:10px 12px;vertical-align:top;text-align:left}
+  .tbl thead th{background:var(--head);font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);white-space:nowrap}
+  .tbl tbody th{background:var(--card);white-space:nowrap;font-size:14px}
+  .tbl tbody th small{display:block;font-weight:400;color:var(--muted);font-size:12px}
+  .chip{display:inline-block;border:1px solid;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:600}
+  .high{background:var(--high-bg);border-color:var(--high-st);color:var(--high-fg)}
+  .ind{background:var(--ind-bg);border-color:var(--ind-st);color:var(--ind-fg)}
+  .none{background:var(--none-bg);border-color:var(--none-st);color:var(--none-fg)}
+  .legend{margin:14px 0 26px;display:flex;gap:16px;flex-wrap:wrap;color:var(--muted);font-size:13px;align-items:center}
+  h2{font-size:17px;margin:26px 0 12px}
+  .cards{display:grid;grid-template-columns:1fr;gap:14px}
+  @media(min-width:760px){.cards{grid-template-columns:1fr 1fr}}
+  .card{border:1px solid var(--line);border-radius:12px;padding:14px 16px;background:var(--card)}
+  .card h3{margin:0 0 4px;font-size:15px}
+  .card .rel{margin:0 0 8px}
+  .card p{margin:6px 0;font-size:13.5px}
+  .card p b{color:var(--muted);font-weight:600}
+  .foot{color:var(--muted);font-size:12.5px;margin-top:22px;border-top:1px solid var(--line);padding-top:12px}
+  .scroll{overflow-x:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>MIG in OSAC — service mapping</h1>
+  <p class="sub">MIG evaluated against each OSAC service. "CLaaS" is OSAC's CaaS (Cluster); Container-as-a-Service is not a distinct OSAC service.</p>
+
+  <div class="legend">
+    <span class="chip high">High</span> a first-class MIG product
+    <span class="chip ind">Indirect</span> a capability on tenant-owned capacity
+    <span class="chip none">None</span> not a distinct OSAC service
+  </div>
+
+  <div class="scroll">
+  <table class="tbl">
+    <thead>
+      <tr>
+        <th>Service</th><th>Relevance</th><th>Integration model</th><th>Tenancy &amp; isolation</th><th>Lifecycle</th><th>Cloud-agnostic</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <th>BMaaS<small>BareMetalInstance</small></th>
+        <td><span class="chip ind">Indirect</span></td>
+        <td>Advertise MIG-capable hosts; optional default geometry at provisioning. Tenant slices within their host.</td>
+        <td>Whole-host, single tenant. MIG is <b>intra-tenant</b> isolation.</td>
+        <td>Allocate host (opt. geometry) &rarr; tenant reslices &rarr; reclaim whole host.</td>
+        <td>Metal3 is neutral; geometry via host first-boot config.</td>
+      </tr>
+      <tr>
+        <th>VMaaS<small>ComputeInstance</small></th>
+        <td><span class="chip high">High</span></td>
+        <td>Extend <code>GpuSpec</code> with a MIG profile; attach a slice (MIG device / MIG-backed vGPU) to the VM.</td>
+        <td>VM + MIG fence. <b>Cross-tenant</b>: different tenants' VMs share one card.</td>
+        <td>Create with a tier &rarr; attach slice. GpuSpec immutable &rarr; resize = recreate.</td>
+        <td>KubeVirt + MIG passthrough; tier &rarr; per-model name.</td>
+      </tr>
+      <tr>
+        <th>CaaS (Cluster)<small>ClusterOrder &mdash; brief's "CLaaS"</small></th>
+        <td><span class="chip high">High</span></td>
+        <td>MIG geometry on a GPU node set; GPU Operator advertises <code>nvidia.com/mig-*</code>; HardwareProfiles expose tiers.</td>
+        <td>Cluster-per-order. MIG is <b>intra-tenant</b> (between the tenant's namespaces).</td>
+        <td>Geometry set in the template; reslice is a disruptive day-2 node-pool op; reclaim on delete.</td>
+        <td>OpenShift + GPU Operator; geometry in the portable template.</td>
+      </tr>
+      <tr>
+        <th>CaaS (Container)<small>brief's "CaaS"</small></th>
+        <td><span class="chip none">None</span></td>
+        <td colspan="4">Not a distinct OSAC service &mdash; no container / namespace / serverless tenant offering. MIG at container granularity is realized inside a CaaS cluster (pods requesting <code>nvidia.com/mig-*</code>) or a MaaS runtime. State why, fold in.</td>
+      </tr>
+      <tr>
+        <th>MaaS (Models)<small>RHOAI / vLLM &mdash; partly in-flight</small></th>
+        <td><span class="chip high">High</span></td>
+        <td>Serving runtime requests a slice via HardwareProfile; catalog maps model size &rarr; slice tier.</td>
+        <td>Shared serving host. <b>Cross-tenant</b>: per-tenant endpoints, hardware-fenced.</td>
+        <td>Subscribe &rarr; endpoint on a sized slice &rarr; scale &rarr; reclaim on unsubscribe.</td>
+        <td>RHOAI / vLLM / KServe; HardwareProfile is the portable interface.</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Where MIG earns its keep</h2>
+  <div class="cards">
+    <div class="card">
+      <h3>Cross-tenant product &mdash; VMaaS &amp; MaaS</h3>
+      <p class="rel"><span class="chip high">High</span></p>
+      <p>OSAC owns the shared host, so one physical GPU is split between <b>different tenants</b>, each on a silicon-fenced slice. This is MIG as a multi-tenant product: slice-backed VMs and model endpoints, metered per use.</p>
+    </div>
+    <div class="card">
+      <h3>Intra-tenant capability &mdash; BMaaS &amp; CaaS</h3>
+      <p class="rel"><span class="chip ind">Indirect</span></p>
+      <p>The tenant owns the capacity (a whole host, or their own cluster), so MIG fences <b>the tenant's own workloads</b>. OSAC advertises MIG capability and, for clusters, sets the node-set geometry; it does not share the card across tenants.</p>
+    </div>
+  </div>
+
+  <h2>Net-new vs reused</h2>
+  <div class="cards">
+    <div class="card">
+      <h3>Reused</h3>
+      <p>Template &rarr; CatalogItem &rarr; AAP-role path; fulfillment-service + osac-operator; <code>GpuSpec</code> + KubeVirt host-device passthrough; GPU node sets; tenant model.</p>
+    </div>
+    <div class="card">
+      <h3>Net-new</h3>
+      <p>A MIG profile on <code>GpuSpec</code> / node sets; a role that sets geometry and attaches a slice; per-slice metering; a MIG-slice-by-profile quota dimension; a <b>Cloud Infrastructure Admin</b> persona for the GPU fleet and geometry.</p>
+    </div>
+  </div>
+
+  <div class="foot">
+    Today OSAC's GPU model is whole-device only (<code>GpuSpec</code>, PCI passthrough); MIG / partitioning appears nowhere, so the slice is genuinely net-new. Companion: architecture.html
+  </div>
+</div>
+</body>
+</html>

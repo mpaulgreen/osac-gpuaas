@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MIG in OSAC — Architecture</title>
+<style>
+  :root{
+    --bg:#ffffff; --fg:#1b1b1f; --muted:#5b5b66; --line:#d9d9e0; --card:#f7f7fb;
+    --purple-bg:#eeedfe; --purple-st:#534ab7; --purple-fg:#26215c;
+    --coral-bg:#faece7; --coral-st:#993c1d; --coral-fg:#4a1b0c;
+    --blue-bg:#e6f1fb; --blue-st:#185fa5; --blue-fg:#042c53;
+    --teal-bg:#e1f5ee; --teal-st:#0f6e56; --teal-fg:#04342c;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#15151a; --fg:#ececf1; --muted:#a2a2b0; --line:#34343f; --card:#1e1e26;
+      --purple-bg:#262150; --purple-st:#9b93f0; --purple-fg:#e6e3ff;
+      --coral-bg:#3a1a0d; --coral-st:#e08a63; --coral-fg:#ffe6da;
+      --blue-bg:#0d2a47; --blue-st:#6fb0ec; --blue-fg:#dcecff;
+      --teal-bg:#0d3328; --teal-st:#4fc39b; --teal-fg:#d7f5ea; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    padding:28px 16px 48px}
+  .wrap{max-width:1080px;margin:0 auto}
+  h1{font-size:26px;margin:0 0 4px}
+  .sub{color:var(--muted);margin:0 0 22px;font-size:15px}
+  .layer{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:0 0 14px;background:var(--card)}
+  .layer > .lh{font-weight:700;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:0 0 10px}
+  .row{display:flex;flex-wrap:wrap;gap:10px}
+  .box{flex:1 1 180px;border:1px solid;border-radius:10px;padding:10px 12px;min-width:160px}
+  .box b{display:block;font-size:14px;margin-bottom:2px}
+  .box span{font-size:12.5px;color:var(--muted)}
+  .purple{background:var(--purple-bg);border-color:var(--purple-st);color:var(--purple-fg)}
+  .coral{background:var(--coral-bg);border-color:var(--coral-st);color:var(--coral-fg)}
+  .blue{background:var(--blue-bg);border-color:var(--blue-st);color:var(--blue-fg)}
+  .teal{background:var(--teal-bg);border-color:var(--teal-st);color:var(--teal-fg)}
+  .purple span,.coral span,.blue span,.teal span{color:inherit;opacity:.8}
+  .arrow{text-align:center;color:var(--muted);font-size:20px;line-height:1;margin:2px 0 10px}
+  .split{display:grid;grid-template-columns:1fr;gap:16px}
+  @media(min-width:820px){.split{grid-template-columns:1fr 290px}}
+  .rail{border:1px dashed var(--line);border-radius:12px;padding:14px 16px;background:transparent}
+  .rail h3{margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+  .rail p{margin:0 0 12px;font-size:13.5px}
+  .rail code{background:var(--card);border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:12.5px}
+  .foot{color:var(--muted);font-size:12.5px;margin-top:18px;border-top:1px solid var(--line);padding-top:12px}
+  .pill{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 9px;font-size:12px;color:var(--muted);margin-left:8px;vertical-align:middle}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>MIG in OSAC — architecture</h1>
+  <p class="sub">A MIG slice is sold through OSAC's existing catalog path. Cloud-agnostic and hardware-agnostic: the tenant buys a tier, the platform realizes it to a Kubernetes device-plugin resource name identical on every cloud and every MIG-capable card.</p>
+
+  <div class="split">
+    <div>
+      <div class="layer">
+        <div class="lh">Tenant &amp; catalog — what is bought</div>
+        <div class="row">
+          <div class="box blue"><b>Tenant order</b><span>a slice tier: Small / Medium / Large / Whole</span></div>
+          <div class="box blue"><b>CatalogItem</b><span>field_definitions expose the MIG tier</span></div>
+          <div class="box blue"><b>Template</b><span>Ansible role; realizes tier &rarr; per-model profile</span></div>
+        </div>
+      </div>
+      <div class="arrow">&darr;</div>
+
+      <div class="layer">
+        <div class="lh">OSAC control plane — what is operated</div>
+        <div class="row">
+          <div class="box purple"><b>fulfillment-service</b><span>desired state (PostgreSQL)</span></div>
+          <div class="box purple"><b>osac-operator</b><span>drives provisioning via AAP</span></div>
+          <div class="box purple"><b>AAP role</b><span>sets MIG geometry, attaches the slice</span></div>
+        </div>
+      </div>
+      <div class="arrow">&darr;</div>
+
+      <div class="layer">
+        <div class="lh">Services — where a slice is consumed</div>
+        <div class="row">
+          <div class="box teal"><b>VMaaS</b><span>slice into a VM (cross-tenant)</span></div>
+          <div class="box teal"><b>MaaS</b><span>model endpoint on a slice (cross-tenant)</span></div>
+          <div class="box teal"><b>CaaS (Cluster)</b><span>slices on GPU node sets (intra-tenant)</span></div>
+          <div class="box teal"><b>BMaaS</b><span>MIG-capable host; tenant slices (intra-tenant)</span></div>
+        </div>
+        <div style="margin-top:10px;font-size:12.5px;color:var(--muted)">
+          Container-as-a-Service is not a distinct OSAC service &mdash; MIG at container granularity lives inside a CaaS cluster or a MaaS runtime.
+        </div>
+      </div>
+      <div class="arrow">&darr;</div>
+
+      <div class="layer">
+        <div class="lh">Hardware — the fenced unit</div>
+        <div class="row">
+          <div class="box coral"><b>MIG-capable GPU fleet</b><span>A100 &middot; A30 &middot; H100 &middot; H200 &middot; B200 &middot; GB200 &middot; RTX PRO &middot; future</span></div>
+          <div class="box coral"><b>MIG slice</b><span>1g &hellip; 7g, fenced in silicon</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="rail">
+        <h3>Cloud-agnostic contract</h3>
+        <p>Every service builds on the same Kubernetes contract: <code>nvidia.com/mig-&lt;profile&gt;</code> and its RHOAI HardwareProfile. That name is a GPU-driver and Kubernetes fact &mdash; identical on AWS, Azure, GCP, IBM Cloud, or a sovereign enclave.</p>
+        <h3>Hardware-agnostic tiers</h3>
+        <p>The catalog speaks an abstract tier; the role realizes it per GPU model:</p>
+        <p>
+          <code>1g</code> &rarr; 1g.5gb (A100-40) &middot; 1g.10gb (H100-80) &middot; 1g.18gb (H200)<br>
+          <code>3g</code> &rarr; 3g.20gb &middot; 3g.40gb &middot; 3g.71gb
+        </p>
+        <h3>Only cloud-specific step</h3>
+        <p>Procuring MIG-capable hosts &mdash; already abstracted by OSAC inventory. Everything above the host is cloud-neutral.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot">
+    MIG adds no new OSAC service. It extends the Template &rarr; CatalogItem &rarr; AAP-role path, plus net-new per-slice metering, a MIG-slice quota dimension, and a Cloud Infrastructure Admin persona that owns the GPU fleet and the MIG geometry.
+    <span class="pill">Companion: service-mapping.html</span>
+  </div>
+</div>
+</body>
+</html>
