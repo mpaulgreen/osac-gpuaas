@@ -12,7 +12,7 @@ product rests on, then the **product vision** itself: what MIG makes possible, a
 > [`mig-operational-concept.md`](mig-operational-concept.md) (slice → telemetry → billing). The concepts were
 > **validated on one 8×H100 node** (`ocp-h200-0`); that node is used throughout as the worked example, and
 > the model generalizes to a **multi-node, mixed-GPU-class fleet** (see §3). **Personas:** Cloud Provider
-> Admin, Tenant Admin, Tenant User.
+> Admin, Cloud Infrastructure Admin, Tenant Admin, Tenant User.
 
 ---
 
@@ -168,13 +168,13 @@ flowchart TB
 
 ## 5. From silicon to invoice — the operational lifecycle
 
-A slice becomes a *sellable, metered* unit through a chain of components: the Provider Admin sets the
-geometry, **MIG Manager** repartitions the hardware, the **device plugin** makes slices schedulable, the
+A slice becomes a *sellable, metered* unit through a chain of components: the Cloud Infrastructure Admin sets
+the geometry, **MIG Manager** repartitions the hardware, the **device plugin** makes slices schedulable, the
 **scheduler** binds one to a tenant pod, and **DCGM** emits per-slice telemetry that becomes the bill.
 
 ```mermaid
 flowchart LR
-  ADMIN["Provider Admin<br/>sets mig.config label"] --> MM["MIG Manager<br/>repartitions the hardware"]
+  ADMIN["Cloud Infrastructure Admin<br/>sets mig.config label"] --> MM["MIG Manager<br/>repartitions the hardware"]
   MM --> DP["Device plugin<br/>advertises mig-1g.10gb: N"]
   DP --> SCHED["Scheduler binds a slice<br/>to a tenant pod"]
   SCHED --> DCGM["DCGM exporter<br/>per-slice telemetry<br/>(GPU_I_PROFILE, UUID, util)"]
@@ -225,21 +225,32 @@ Kubernetes resource name encodes the per-card memory, so a tenant SKU = a tier *
 So "Small" is `mig-1g.5gb` on an A100-40GB, `mig-1g.10gb` on an A100-80GB or H100-80GB, and `mig-1g.18gb` on
 an H200 — same tier, different resource name and price per class (§3).
 
-## 8. Personas & operating model (3 roles)
+## 8. Personas & operating model (4 roles)
 
-The **Cloud Provider Admin** owns both the infrastructure and the product catalog: with MIG, *slicing a node
-is simultaneously an infrastructure act and a product-catalog act* (set a node label → hardware repartitions
-→ tiers appear). That keeps the operating model simple, but it concentrates the one genuinely risky operation
-(the disruptive reslice) in a single role.
+Two provider-side roles run GPUaaS, and MIG draws a hard line between them. The **Cloud Infrastructure Admin**
+owns the hardware: the GPU fleet, the enablement stack (NFD, GPU Operator, driver, device plugin, DCGM), and
+the **MIG partitioning itself** — setting a node's geometry and carrying the one genuinely risky operation, the
+node-wide reslice. The **Cloud Provider Admin** owns the product: the slice-tier catalog (HardwareProfiles),
+per-tenant quotas, and the rating / billing pipeline that turns the Infra Admin's telemetry into invoices. The
+seam between them is the MIG constraint made visible: because geometry is static and node-level, the catalog is
+**bounded by the geometry the Infrastructure Admin has provisioned** — adding or changing a tier mix means the
+Provider Admin **requests a reslice**, a scheduled, disruptive operation, not a self-service catalog edit.
+(DRA / DynamicMIG collapses this handoff — §12.)
 
 ```mermaid
 flowchart TB
-  subgraph PROV["Cloud Provider Admin - owns infra + catalog + meter"]
+  subgraph INFRA["Cloud Infrastructure Admin - owns the hardware"]
     direction LR
-    P1["Node pools &<br/>fixed geometry"]
-    P2["HardwareProfile<br/>tier catalog"]
-    P3["Per-tenant<br/>ResourceQuota"]
-    P4["DCGM -> billing"]
+    I1["GPU nodes +<br/>enablement stack"]
+    I2["MIG partitioning<br/>+ node geometry"]
+    I3["Node pools by<br/>class x geometry"]
+    I4["DCGM telemetry<br/>(the raw signal)"]
+  end
+  subgraph PROV["Cloud Provider Admin - owns the product"]
+    direction LR
+    P1["HardwareProfile<br/>tier catalog"]
+    P2["Per-tenant<br/>ResourceQuota"]
+    P3["Rating + billing"]
   end
   subgraph TADM["Tenant Admin - one org only"]
     direction LR
@@ -251,13 +262,16 @@ flowchart TB
     U1["Pick a tier<br/>in RHOAI"]
     U2["Run & manage<br/>workloads"]
   end
+  INFRA -->|"publishes geometry + capacity"| PROV
   PROV -->|"publishes tiers + quota"| TADM
   TADM -->|"grants self-service"| TUSR
 
+  classDef infra fill:#faece7,stroke:#993c1d,color:#4a1b0c;
   classDef prov fill:#eeedfe,stroke:#534ab7,color:#26215c;
   classDef tadm fill:#e6f1fb,stroke:#185fa5,color:#042c53;
   classDef tusr fill:#e1f5ee,stroke:#0f6e56,color:#04342c;
-  class P1,P2,P3,P4 prov;
+  class I1,I2,I3,I4 infra;
+  class P1,P2,P3 prov;
   class T1,T2 tadm;
   class U1,U2 tusr;
 ```
@@ -273,16 +287,20 @@ flowchart LR
   V3 --> V4["4. Consume<br/>self-service tier"]
   V4 --> V5["5. Meter<br/>GPU-seconds, invoice"]
 
+  classDef infra fill:#faece7,stroke:#993c1d,color:#4a1b0c;
   classDef prov fill:#eeedfe,stroke:#534ab7,color:#26215c;
   classDef both fill:#e6f1fb,stroke:#185fa5,color:#042c53;
   classDef user fill:#e1f5ee,stroke:#0f6e56,color:#04342c;
-  class V1,V2,V5 prov;
+  class V1 infra;
+  class V2,V5 prov;
   class V3 both;
   class V4 user;
 ```
 
-Provider Admin owns stages 1, 2, 5; entitlement (3) is shared with the Tenant Admin (who sub-allocates
-the org's quota); the Tenant User drives stage 4.
+The Cloud Infrastructure Admin owns stage 1 (provisions the fixed geometry per pool); the Cloud Provider Admin
+owns stages 2 and 5 (publishes the catalog, and rates the telemetry the Infra Admin emits into invoices);
+entitlement (3) is shared with the Tenant Admin (who sub-allocates the org's quota); the Tenant User drives
+stage 4.
 
 ## 10. Advantages of a MIG-only solution
 
@@ -326,9 +344,11 @@ the org's quota); the Tenant User drives stage 4.
 - **Not for big / multi-GPU jobs.** Slices can't span cards; whole cards combine over NVLink **only within a
   node**. Cross-node multi-GPU (70B+ training across machines) needs RoCE/RDMA + the Network Operator, which
   this prototype deliberately dropped — so it's out of scope here.
-- **Operational burden + concentrated risk.** Custom layouts require custom ConfigMap → MIG-Manager restart
+- **Operational burden + a cross-role handoff.** Custom layouts require custom ConfigMap → MIG-Manager restart
   → the 30–60s propagation gotcha → cordon/evict discipline — multiplied across pools and GPU classes, all
-  owned by the one Provider Admin role.
+  owned by the **Cloud Infrastructure Admin**. And because the catalog is bounded by that geometry, every tier
+  change the **Cloud Provider Admin** wants is a request for a disruptive reslice by the Infra Admin — a
+  scheduled cross-role handoff, not a self-service edit.
 - **Isolation ceiling.** MIG gives **slice-level** isolation on a **shared host** (shared CPU, PCIe, NVLink
   fabric, driver). It is an I0/I1-grade guarantee — not dedicated-node or confidential-compute. Higher
   grades need separate mechanisms.
@@ -410,7 +430,8 @@ Nothing in the MIG-only v1 as scoped requires a non-GA feature — with two cave
 | Risk | Mitigation |
 |---|---|
 | Wrong tier mix → stranded capacity | Data-driven geometry per pool; accept as a known v1 limit; revisit on demand signal |
-| Reslice breaks running tenants | Never reslice shared live nodes; maintenance windows + cordon/evict first; reserved tenants get fixed-geometry nodes |
+| Reslice breaks running tenants | The Infra Admin never reslices shared live nodes; maintenance windows + cordon/evict first; reserved tenants get fixed-geometry nodes |
+| Catalog change blocked on an infra reslice | Schedule geometry changes with the Infra Admin ahead of demand; name DRA / DynamicMIG as the fix that removes the Infra↔Provider handoff |
 | No spend control / noisy quota | ResourceQuota per namespace as interim; name Kueue as the fix |
 | Large-model tenants unserved | Carve a dedicated Whole-card / no-MIG pool |
 | Mixed-fleet catalog sprawl | Define tiers abstractly (1g … 7g); generate per-class HardwareProfiles + quotas from one template |
@@ -425,3 +446,6 @@ Nothing in the MIG-only v1 as scoped requires a non-GA feature — with two cave
 - **Entitlement honesty** — position ResourceQuota as the v1 stand-in and openly name Kueue as the roadmap,
   or have v1 claim no multi-tenant budgeting at all?
 - **Isolation grades** — map SKUs onto the I0–I4 grades explicitly, or keep grades out of this doc?
+- **Role split** — keep MIG partitioning with the **Cloud Infrastructure Admin** (the infra act, OSAC-canonical)
+  and the catalog with the **Cloud Provider Admin**, or fold both into the Provider Admin for operational
+  simplicity on a small deployment?
