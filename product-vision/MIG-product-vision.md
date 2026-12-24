@@ -22,9 +22,10 @@ product rests on, then the **product vision** itself: what MIG makes possible, a
 
 **MIG (Multi-Instance GPU)** physically partitions one GPU into **up to 7 isolated slices**. Each slice gets
 its own fraction of compute (SMs), its own slice of the card's memory, and its own bandwidth path — enforced
-in silicon. A slice is named `<compute>g.<memory>gb`. The **compute** fractions are the same on every
-MIG-capable card (`1g…7g` = 1/7…7/7); the **memory** per slice scales with the card's total (so the exact
-names differ by GPU class — see §3). The H100 80GB is shown here as the validated example.
+in silicon. A slice is named `<compute>g.<memory>gb`. The **compute** fractions are the same across the
+large data-center cards (`1g…7g` = 1/7…7/7 on A100 / H100 / H200 / Blackwell) — the maximum slice count equals
+the GPU's compute-slice count, so the **A30 is the exception at `1g…4g` (max 4)**. The **memory** per slice
+scales with the card's total (so the exact names differ by GPU class — see §3). The H100 80GB is shown here as the validated example.
 
 ```mermaid
 flowchart LR
@@ -86,24 +87,26 @@ node size (4- vs 8-GPU) and GPU class (§3).
 The validated node is one 8×H100, but the product runs on a **fleet of MIG-capable GPU nodes**, and those
 nodes may be different GPU classes. Three facts shape how the concepts scale.
 
-**1. Only MIG-capable GPUs serve slices.** MIG exists on data-center GPUs — A100, A30, H100, H200, B200. It
-does **not** exist on L4, L40 / L40S, T4, V100, or consumer cards. A node with a non-MIG GPU can only sell
+**1. Only MIG-capable GPUs serve slices.** MIG exists on data-center GPUs — A100, A30, H100, H200, and the
+Blackwell line (B200, B300, GB200, GB300). It does **not** exist on L4, L40 / L40S, T4, V100, or consumer cards. A node with a non-MIG GPU can only sell
 whole GPUs (or coarse time-slices), never hardware-fenced slices — so slice SKUs live only on MIG-capable
 nodes.
 
 **2. Compute fractions are constant; memory scales with the card.** Every MIG GPU slices into the same
-compute steps (`1g…7g` = 1/7…7/7, max 7), but the memory per slice tracks the card's total — so the same tier
-has a different name on each class:
+compute steps up to its ceiling (`1g…7g` = 1/7…7/7, max 7 — **except the A30, which is `1g…4g`, max 4**), but
+the memory per slice tracks the card's total — so the same tier has a different name on each class:
 
 | GPU class | 1g | 2g | 3g | 4g | 7g (whole) |
 |---|---|---|---|---|---|
 | A100 40GB | `1g.5gb` | `2g.10gb` | `3g.20gb` | `4g.20gb` | `7g.40gb` |
 | A100 80GB / **H100 80GB** | `1g.10gb` | `2g.20gb` | `3g.40gb` | `4g.40gb` | `7g.80gb` |
 | H200 141GB | `1g.18gb` | `2g.35gb` | `3g.71gb` | `4g.71gb` | `7g.141gb` |
+| B200 180GB (Blackwell) | `1g.23gb` | `2g.45gb` | `3g.90gb` | `4g.90gb` | `7g.180gb` |
 
 (H100 also offers `1g.20gb`; 94/96 GB H100 variants and `+me` media-engine profiles exist — confirm per card
 with `nvidia-smi mig -lgip`.) So `1g.10gb` is **not** a universal "Small" — it is the H100/A100-80GB
-realization of the Small tier.
+realization of the Small tier. The **A30 is the outlier** — only 4 compute slices, so its profiles are
+`1g.6gb` / `2g.12gb` / `4g.24gb` (no `3g` or `7g`; the whole card is `4g.24gb`).
 
 **3. The fleet is organized into pools by (GPU class × geometry).** A node is pinned to one geometry (§2); a
 pool is a set of same-class, same-geometry nodes. The scheduler places a slice pod on any node advertising
@@ -328,11 +331,11 @@ stage 4.
   and destructive** — the operator does *not* evict running tenants, so a live reslice leaves dangling GPU
   handles and breaks real CUDA workloads. → Geometry must be **pinned per node pool**; capacity planning is
   up-front, not elastic.
-- **Only MIG-capable GPUs serve slices.** A100 / A30 / H100 / H200 / B200 can; L4 / L40S / T4 / V100 /
-  consumer cannot. Non-MIG nodes in the fleet are whole-GPU or time-slice only — no slice SKUs on them.
+- **Only MIG-capable GPUs serve slices.** A100 / A30 / H100 / H200 / Blackwell (B200 / B300 / GB200 / GB300)
+  can; L4 / L40S / T4 / V100 / consumer cannot. Non-MIG nodes in the fleet are whole-GPU or time-slice only — no slice SKUs on them.
 - **Catalog is per-GPU-class and coarse.** There is no universal slice name — `1g` means 5 / 10 / 18 GB on
-  A100-40 / H100-80 / H200-141. Memory comes in fixed steps only; **max 7 slices/card**. Arbitrary sizes
-  can't be sold.
+  A100-40 / H100-80 / H200-141. Memory comes in fixed steps only; **max 7 slices/card (4 on the A30)**.
+  Arbitrary sizes can't be sold.
 - **Stranded capacity / fragmentation.** A pool sliced `all-1g.10gb` can't serve a Large request without a
   disruptive reslice. A workload pinned to `mig-1g.10gb` stays **Pending even if `2g.20gb` slices — or free
   A100 / H200 slices — sit idle** (no cross-size *or cross-class* substitution without DRA).
@@ -394,7 +397,7 @@ Nothing in the MIG-only v1 as scoped requires a non-GA feature — with two cave
 
 | Capability | Status | Note |
 |---|---|---|
-| MIG hardware partitioning (static slices) | GA | NVIDIA hardware feature (A100 / A30 / H100 / H200 / B200) |
+| MIG hardware partitioning (static slices) | GA | NVIDIA hardware feature (A100 / A30 / H100 / H200 / Blackwell B200–GB300); max 7 slices/card, 4 on the A30 |
 | GPU Operator MIG stack — MIG Manager, `mixed`/`single`, device plugin, custom ConfigMap layouts | GA | v26.7.3 |
 | Hardware isolation between slices | GA | enforced in silicon |
 | Per-slice DCGM telemetry | GA | the raw billing signal (labeled per GPU) |

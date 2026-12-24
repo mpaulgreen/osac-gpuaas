@@ -32,6 +32,8 @@ kueue/
 product-vision/                   # Plain-language concept docs (the "why" behind the three layers)
   MIG-concept.md                  # Concept: MIG hardware isolation — how one H100 serves many tenants
   MIG-product-vision.md           # PM product vision: GPUaaS on MIG alone (SKU tiers, 4 personas incl. Cloud Infrastructure Admin, advantages/constraints)
+                                  #   Google Slides deck (v1, Red Hat-styled, maintained in place via the Slides connector — stable link):
+                                  #   https://docs.google.com/presentation/d/1pavtlXVjAflnsGCHh9nW5N3KsfApRNyh8CLixf6cBXk/edit
   mig-operational-concept.md      # Concept: MIG end-to-end operations (slice → telemetry → billing)
   DRA-concept.md                  # Concept: DRA per-workload selection, rides on MIG
   DRA-product-vision.md           # PM product vision: GPUaaS on DRA (demand-shaped; GA-today vs when DynamicMIG is GA)
